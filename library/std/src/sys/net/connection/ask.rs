@@ -121,7 +121,7 @@ fn set_option(socket: &FileDesc, option: u32, value: bool) -> io::Result<()> {
 }
 fn take_error(socket: &FileDesc) -> io::Result<Option<io::Error>> {
     let code = askrust::net::take_error(socket.as_raw_fd()).map_err(ask_error)?;
-    Ok((code != 0).then(|| io::Error::from_raw_os_error(i32::from(code))))
+    Ok((code != 0).then(|| ask_error(askrust::Error::from_code(code))))
 }
 fn recv(
     socket: &FileDesc,

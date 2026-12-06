@@ -1,21 +1,40 @@
-//! Raw OS errors on ask are `askrust` runtime error codes.
+//! ASK runtime codes and hosted POSIX errno occupy distinct raw ranges.
 
 use crate::{fmt, io};
 
+const HOSTED_NATIVE_BASE: i32 = i32::MIN;
+
+pub(crate) fn from_native(error: askrust::Error) -> io::Error {
+    let code = i32::from(error.code());
+    let raw = if askrust::error::hosted_errno().is_some() {
+        HOSTED_NATIVE_BASE + code
+    } else {
+        code
+    };
+    io::Error::from_raw_os_error(raw)
+}
+
 pub fn errno() -> io::RawOsError {
-    0
+    askrust::error::hosted_errno().unwrap_or(0)
 }
 
 pub fn is_interrupted(code: io::RawOsError) -> bool {
-    code == i32::from(askrust::error::code::INTERRUPTED)
+    classify(code) == askrust::error::code::INTERRUPTED
 }
 
-pub fn decode_error_kind(code: io::RawOsError) -> io::ErrorKind {
+fn classify(raw: io::RawOsError) -> u16 {
+    if askrust::error::hosted_errno().is_none() {
+        return u16::try_from(raw).unwrap_or_default();
+    }
+    if raw >= 0 {
+        return askrust::error::errno_info(raw).0;
+    }
+    (raw - HOSTED_NATIVE_BASE).try_into().unwrap_or_default()
+}
+
+pub fn decode_error_kind(raw: io::RawOsError) -> io::ErrorKind {
     use askrust::error::code;
-    let Ok(code) = u16::try_from(code) else {
-        return io::ErrorKind::Uncategorized;
-    };
-    match code {
+    match classify(raw) {
         code::NOT_FOUND => io::ErrorKind::NotFound,
         code::PERMISSION_DENIED => io::ErrorKind::PermissionDenied,
         code::CONNECTION_REFUSED => io::ErrorKind::ConnectionRefused,
@@ -46,13 +65,29 @@ pub fn decode_error_kind(code: io::RawOsError) -> io::ErrorKind {
         code::STORAGE_FULL => io::ErrorKind::StorageFull,
         code::STALE_NETWORK_FILE_HANDLE => io::ErrorKind::StaleNetworkFileHandle,
         code::OTHER => io::ErrorKind::Other,
+        code::IN_PROGRESS => io::ErrorKind::InProgress,
+        code::ARGUMENT_LIST_TOO_LONG => io::ErrorKind::ArgumentListTooLong,
+        code::DEADLOCK => io::ErrorKind::Deadlock,
+        code::FILE_TOO_LARGE => io::ErrorKind::FileTooLarge,
+        code::HOST_UNREACHABLE => io::ErrorKind::HostUnreachable,
+        code::FILESYSTEM_LOOP => io::ErrorKind::FilesystemLoop,
+        code::TOO_MANY_LINKS => io::ErrorKind::TooManyLinks,
+        code::NETWORK_DOWN => io::ErrorKind::NetworkDown,
+        code::NETWORK_UNREACHABLE => io::ErrorKind::NetworkUnreachable,
+        code::NOT_SEEKABLE => io::ErrorKind::NotSeekable,
+        code::EXECUTABLE_FILE_BUSY => io::ErrorKind::ExecutableFileBusy,
+        code::TOO_MANY_OPEN_FILES => io::ErrorKind::TooManyOpenFiles,
+        code::INPUT_OUTPUT_ERROR => io::ErrorKind::InputOutputError,
         _ => io::ErrorKind::Uncategorized,
     }
 }
 
-pub fn format_error(code: io::RawOsError, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match u16::try_from(code) {
-        Ok(code) => f.write_str(askrust::Error::from_code(code).description()),
-        Err(_) => f.write_str("unknown ASK runtime error"),
+pub fn format_error(raw: io::RawOsError, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    if raw >= 0 && askrust::error::hosted_errno().is_some() {
+        return f.write_str(askrust::error::errno_info(raw).1);
+    }
+    match classify(raw) {
+        0 => f.write_str("unknown ASK runtime error"),
+        code => f.write_str(askrust::Error::from_code(code).description()),
     }
 }

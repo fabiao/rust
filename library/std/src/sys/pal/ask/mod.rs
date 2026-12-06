@@ -18,16 +18,18 @@ pub fn unsupported<T>() -> io::Result<T> {
 }
 
 pub fn unsupported_err() -> io::Error {
-    io::const_error!(io::ErrorKind::Unsupported, "operation not supported on ask yet")
+    io::const_error!(
+        io::ErrorKind::Unsupported,
+        "operation not supported on ask yet"
+    )
 }
 
 pub fn abort_internal() -> ! {
     askrust::rt::abort()
 }
 
-/// A runtime error as an `io::Error` whose raw OS code is the runtime code.
 pub(crate) fn ask_error(error: askrust::Error) -> io::Error {
-    io::Error::from_raw_os_error(i32::from(error.code()))
+    crate::sys::io::from_native(error)
 }
 
 // SAFETY: must be called only once during runtime initialization.

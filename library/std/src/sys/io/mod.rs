@@ -41,6 +41,8 @@ pub use alloc_crate::io::DEFAULT_BUF_SIZE;
     not(any(target_os = "dragonfly", target_os = "vxworks", target_os = "rtems"))
 ))]
 pub use error::errno_location;
+#[cfg(target_os = "ask")]
+pub(crate) use error::from_native;
 #[cfg(any(
     all(
         target_family = "unix",

@@ -192,21 +192,31 @@ impl FileAttr {
 }
 
 #[derive(Clone, Debug)]
-pub struct OpenOptions {
-    flags: u32,
-}
+pub struct OpenOptions(askrust::fs::OpenOptions);
 
 impl OpenOptions {
     pub fn new() -> OpenOptions {
-        OpenOptions { flags: 0 }
+        OpenOptions(askrust::fs::OpenOptions {
+            flags: 0,
+            mode: open::DEFAULT_MODE,
+            custom_flags: 0,
+        })
     }
 
     fn set(&mut self, flag: u32, value: bool) {
         if value {
-            self.flags |= flag;
+            self.0.flags |= flag;
         } else {
-            self.flags &= !flag;
+            self.0.flags &= !flag;
         }
+    }
+
+    pub(crate) fn set_mode(&mut self, mode: u32) {
+        self.0.mode = mode;
+    }
+
+    pub(crate) fn custom_flags(&mut self, flags: i32) {
+        self.0.custom_flags = flags;
     }
 
     pub fn nofollow(&mut self, nofollow: bool) {
@@ -251,7 +261,7 @@ impl File {
     }
 
     pub fn open(path: &Path, opts: &OpenOptions) -> io::Result<File> {
-        askrust::fs::open(text(path)?, opts.flags)
+        askrust::fs::open(text(path)?, opts.0)
             .map(File::from_raw)
             .map_err(ask_error)
     }
@@ -388,7 +398,7 @@ impl Dir {
     }
 
     pub fn open(path: &Path, opts: &OpenOptions) -> io::Result<Self> {
-        let dir = askrust::fs::dir_open(text(path)?, opts.flags).map_err(ask_error)?;
+        let dir = askrust::fs::dir_open(text(path)?, opts.0).map_err(ask_error)?;
         Ok(Dir {
             file: File::from_raw(dir.fd),
             provider: dir.provider,
@@ -409,13 +419,13 @@ impl Dir {
     }
 
     pub fn open_file(&self, path: &Path, opts: &OpenOptions) -> io::Result<File> {
-        askrust::fs::dir_open_at(self.runtime(), text(path)?, opts.flags, false)
+        askrust::fs::dir_open_at(self.runtime(), text(path)?, opts.0, false)
             .map(File::from_raw)
             .map_err(ask_error)
     }
 
     pub fn open_dir(&self, path: &Path, opts: &OpenOptions) -> io::Result<Self> {
-        let fd = askrust::fs::dir_open_at(self.runtime(), text(path)?, opts.flags, true)
+        let fd = askrust::fs::dir_open_at(self.runtime(), text(path)?, opts.0, true)
             .map_err(ask_error)?;
         Ok(Dir {
             file: File::from_raw(fd),
