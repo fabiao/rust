@@ -8,24 +8,77 @@ use crate::net::{
 };
 use crate::os::fd::FromRawFd;
 use crate::sync::Mutex;
+use crate::sys::FromInner;
 use crate::sys::fd::FileDesc;
 use crate::sys::pal::{ask_error, unsupported_err};
 use crate::sys::unsupported;
 use crate::time::Duration;
 
+pub type Socket = FileDesc;
+
+macro_rules! socket_fd {
+    ($($socket:ident),+ $(,)?) => {$(
+        impl $socket {
+            pub fn socket(&self) -> &Socket {
+                &self.socket
+            }
+
+            pub fn into_socket(self) -> Socket {
+                self.socket
+            }
+        }
+    )+};
+}
+
+socket_fd!(TcpStream, TcpListener, UdpSocket);
+
+impl FromInner<Socket> for TcpStream {
+    fn from_inner(socket: Socket) -> Self {
+        Self {
+            socket,
+            read_timeout: Mutex::new(None),
+            write_timeout: Mutex::new(None),
+        }
+    }
+}
+
+impl FromInner<Socket> for TcpListener {
+    fn from_inner(socket: Socket) -> Self {
+        Self { socket }
+    }
+}
+
+impl FromInner<Socket> for UdpSocket {
+    fn from_inner(socket: Socket) -> Self {
+        Self {
+            socket,
+            read_timeout: Mutex::new(None),
+            write_timeout: Mutex::new(None),
+        }
+    }
+}
+
 fn first_addr<A: ToSocketAddrs>(addr: A) -> io::Result<SocketAddr> {
-    addr.to_socket_addrs()?.next().ok_or(io::Error::NO_ADDRESSES)
+    addr.to_socket_addrs()?
+        .next()
+        .ok_or(io::Error::NO_ADDRESSES)
 }
 fn to_endpoint(addr: SocketAddr) -> io::Result<Endpoint> {
     match addr {
         SocketAddr::V4(v4) => {
             let mut address = [0; 16];
             address[..4].copy_from_slice(&v4.ip().octets());
-            Ok(Endpoint { family: family::IPV4, port: v4.port(), address })
+            Ok(Endpoint {
+                family: family::IPV4,
+                port: v4.port(),
+                address,
+            })
         }
-        SocketAddr::V6(v6) if v6.scope_id() == 0 && v6.flowinfo() == 0 => {
-            Ok(Endpoint { family: family::IPV6, port: v6.port(), address: v6.ip().octets() })
-        }
+        SocketAddr::V6(v6) if v6.scope_id() == 0 && v6.flowinfo() == 0 => Ok(Endpoint {
+            family: family::IPV6,
+            port: v6.port(),
+            address: v6.ip().octets(),
+        }),
         _ => Err(unsupported_err()),
     }
 }
@@ -37,7 +90,10 @@ fn socket_addr(endpoint: Endpoint) -> io::Result<SocketAddr> {
                 .get(..4)
                 .and_then(|v| v.try_into().ok())
                 .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
-            Ok(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(bytes), endpoint.port)))
+            Ok(SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::from(bytes),
+                endpoint.port,
+            )))
         }
         family::IPV6 => Ok(SocketAddr::V6(SocketAddrV6::new(
             Ipv6Addr::from(endpoint.address),
@@ -49,7 +105,9 @@ fn socket_addr(endpoint: Endpoint) -> io::Result<SocketAddr> {
     }
 }
 fn millis(timeout: Option<Duration>) -> u64 {
-    timeout.map_or(NO_TIMEOUT, |value| u64::try_from(value.as_millis()).unwrap_or(NO_TIMEOUT))
+    timeout.map_or(NO_TIMEOUT, |value| {
+        u64::try_from(value.as_millis()).unwrap_or(NO_TIMEOUT)
+    })
 }
 fn socket(fd: i32) -> FileDesc {
     // SAFETY: the runtime returned a newly bound socket descriptor owned by the caller.
@@ -65,12 +123,28 @@ fn take_error(socket: &FileDesc) -> io::Result<Option<io::Error>> {
     let code = askrust::net::take_error(socket.as_raw_fd()).map_err(ask_error)?;
     Ok((code != 0).then(|| io::Error::from_raw_os_error(i32::from(code))))
 }
-fn recv(socket: &FileDesc, buf: &mut [u8], timeout: Option<Duration>, datagram: bool) -> io::Result<(usize, Endpoint)> {
+fn recv(
+    socket: &FileDesc,
+    buf: &mut [u8],
+    timeout: Option<Duration>,
+    datagram: bool,
+) -> io::Result<(usize, Endpoint)> {
     askrust::net::recv(socket.as_raw_fd(), buf, millis(timeout), datagram).map_err(ask_error)
 }
-fn send(socket: &FileDesc, buf: &[u8], timeout: Option<Duration>, destination: Option<SocketAddr>) -> io::Result<usize> {
+fn send(
+    socket: &FileDesc,
+    buf: &[u8],
+    timeout: Option<Duration>,
+    destination: Option<SocketAddr>,
+) -> io::Result<usize> {
     let destination = destination.map(to_endpoint).transpose()?;
-    askrust::net::send(socket.as_raw_fd(), buf, millis(timeout), destination.as_ref()).map_err(ask_error)
+    askrust::net::send(
+        socket.as_raw_fd(),
+        buf,
+        millis(timeout),
+        destination.as_ref(),
+    )
+    .map_err(ask_error)
 }
 fn validate_timeout(timeout: Option<Duration>) -> io::Result<()> {
     if timeout.is_some_and(|value| value.is_zero()) {
@@ -96,7 +170,7 @@ impl TcpStream {
         let endpoint = to_endpoint(*addr)?;
         let timeout = u64::try_from(timeout.as_millis()).unwrap_or(NO_TIMEOUT);
         let socket = socket(askrust::net::tcp_connect(&endpoint, timeout).map_err(ask_error)?);
-        Ok(Self { socket, read_timeout: Mutex::new(None), write_timeout: Mutex::new(None) })
+        Ok(Self::from_inner(socket))
     }
 
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
@@ -197,7 +271,8 @@ impl TcpStream {
     }
 
     pub fn nodelay(&self) -> io::Result<bool> {
-        askrust::net::option(self.socket.as_raw_fd(), askrust::net::option::NODELAY).map_err(ask_error)
+        askrust::net::option(self.socket.as_raw_fd(), askrust::net::option::NODELAY)
+            .map_err(ask_error)
     }
 
     pub fn set_ttl(&self, _ttl: u32) -> io::Result<()> {
@@ -232,7 +307,9 @@ pub struct TcpListener {
 impl TcpListener {
     pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<TcpListener> {
         let endpoint = to_endpoint(first_addr(addr)?)?;
-        Ok(Self { socket: socket(askrust::net::tcp_listen(&endpoint).map_err(ask_error)?) })
+        Ok(Self::from_inner(socket(
+            askrust::net::tcp_listen(&endpoint).map_err(ask_error)?,
+        )))
     }
 
     pub fn socket_addr(&self) -> io::Result<SocketAddr> {
@@ -250,7 +327,9 @@ impl TcpListener {
     }
 
     pub fn duplicate(&self) -> io::Result<TcpListener> {
-        Ok(Self { socket: self.socket.duplicate()? })
+        Ok(Self {
+            socket: self.socket.duplicate()?,
+        })
     }
 
     pub fn set_ttl(&self, _ttl: u32) -> io::Result<()> {
@@ -296,7 +375,7 @@ impl UdpSocket {
     pub fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<UdpSocket> {
         let endpoint = to_endpoint(first_addr(addr)?)?;
         let socket = socket(askrust::net::udp_bind(&endpoint).map_err(ask_error)?);
-        Ok(Self { socket, read_timeout: Mutex::new(None), write_timeout: Mutex::new(None) })
+        Ok(Self::from_inner(socket))
     }
 
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
@@ -454,7 +533,11 @@ pub struct LookupHost {
 
 impl LookupHost {
     fn one(addr: SocketAddr) -> LookupHost {
-        LookupHost { addresses: [addr; askrust::net::MAX_ADDRESSES], count: 1, index: 0 }
+        LookupHost {
+            addresses: [addr; askrust::net::MAX_ADDRESSES],
+            count: 1,
+            index: 0,
+        }
     }
 }
 
@@ -462,7 +545,11 @@ impl Iterator for LookupHost {
     type Item = SocketAddr;
 
     fn next(&mut self) -> Option<SocketAddr> {
-        let addr = self.addresses.get(self.index).copied().filter(|_| self.index < self.count)?;
+        let addr = self
+            .addresses
+            .get(self.index)
+            .copied()
+            .filter(|_| self.index < self.count)?;
         self.index += 1;
         Some(addr)
     }
@@ -499,7 +586,11 @@ impl<'a> TryFrom<(&'a str, u16)> for LookupHost {
         for (slot, endpoint) in addresses.iter_mut().zip(endpoints.iter().take(count)) {
             *slot = socket_addr(*endpoint)?;
         }
-        Ok(LookupHost { addresses, count, index: 0 })
+        Ok(LookupHost {
+            addresses,
+            count,
+            index: 0,
+        })
     }
 }
 

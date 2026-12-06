@@ -38,6 +38,7 @@ cfg_select! {
         // important platforms
         pub mod darwin;
         pub mod linux;
+        #[cfg_attr(target_os = "ask", path = "ask/unix.rs")]
         pub mod unix;
         pub mod wasi;
         pub mod wasip2;
@@ -52,6 +53,10 @@ cfg_select! {
         pub mod darwin;
         #[cfg(target_os = "linux")]
         pub mod linux;
+    }
+    target_os = "ask" => {
+        #[path = "ask/unix.rs"]
+        pub mod unix;
     }
     target_family = "wasm" => {
         #[cfg(any(target_env = "p1", target_env = "p2", target_env = "p3"))]
@@ -86,10 +91,10 @@ mod net;
 
 #[cfg(target_os = "aix")]
 pub mod aix;
-#[cfg(target_os = "ask")]
-pub mod ask;
 #[cfg(target_os = "android")]
 pub mod android;
+#[cfg(target_os = "ask")]
+pub mod ask;
 #[cfg(target_os = "cygwin")]
 pub mod cygwin;
 #[cfg(target_os = "dragonfly")]

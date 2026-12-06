@@ -1,8 +1,25 @@
 use crate::macros::rustdoc_skip_body;
-use crate::os::fd::owned::{AsFd, BorrowedFd, OwnedFd, unsafe_impl_fd_asrefs};
+#[cfg(not(target_os = "ask"))]
+use crate::os::fd::owned::unsafe_impl_fd_asrefs;
+use crate::os::fd::owned::{AsFd, BorrowedFd, OwnedFd};
 use crate::os::fd::raw::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use crate::sys::{AsInner, FromInner, IntoInner};
 use crate::{net, sys};
+
+fn socket_from_fd(fd: OwnedFd) -> sys::net::Socket {
+    let descriptor = FromInner::from_inner(fd);
+    cfg_select! {
+        target_os = "ask" => { descriptor }
+        _ => { FromInner::from_inner(descriptor) }
+    }
+}
+
+fn socket_into_fd(socket: sys::net::Socket) -> OwnedFd {
+    cfg_select! {
+        target_os = "ask" => { socket.into_inner() }
+        _ => { socket.into_inner().into_inner() }
+    }
+}
 
 macro_rules! impl_as_raw_fd {
     ($($t:ident)*) => {$(
@@ -24,7 +41,7 @@ macro_rules! impl_from_raw_fd {
             #[inline]
             unsafe fn from_raw_fd(fd: RawFd) -> net::$t {
                 unsafe {
-                    let socket = sys::net::Socket::from_inner(FromInner::from_inner(OwnedFd::from_raw_fd(fd)));
+                    let socket = socket_from_fd(OwnedFd::from_raw_fd(fd));
                     net::$t::from_inner(sys::net::$t::from_inner(socket))
                 }
             }
@@ -39,7 +56,7 @@ macro_rules! impl_into_raw_fd {
         impl IntoRawFd for net::$t {
             #[inline]
             fn into_raw_fd(self) -> RawFd {
-                self.into_inner().into_socket().into_inner().into_inner().into_raw_fd()
+                socket_into_fd(self.into_inner().into_socket()).into_raw_fd()
             }
         }
     )*};
@@ -63,7 +80,7 @@ impl From<crate::net::TcpStream> for OwnedFd {
     #[inline]
     #[rustdoc_skip_body]
     fn from(tcp_stream: crate::net::TcpStream) -> OwnedFd {
-        tcp_stream.into_inner().into_socket().into_inner().into_inner()
+        socket_into_fd(tcp_stream.into_inner().into_socket())
     }
 }
 
@@ -73,9 +90,7 @@ impl From<OwnedFd> for crate::net::TcpStream {
     #[inline]
     #[rustdoc_skip_body]
     fn from(owned_fd: OwnedFd) -> Self {
-        Self::from_inner(FromInner::from_inner(FromInner::from_inner(FromInner::from_inner(
-            owned_fd,
-        ))))
+        Self::from_inner(FromInner::from_inner(socket_from_fd(owned_fd)))
     }
 }
 
@@ -96,7 +111,7 @@ impl From<crate::net::TcpListener> for OwnedFd {
     #[inline]
     #[rustdoc_skip_body]
     fn from(tcp_listener: crate::net::TcpListener) -> OwnedFd {
-        tcp_listener.into_inner().into_socket().into_inner().into_inner()
+        socket_into_fd(tcp_listener.into_inner().into_socket())
     }
 }
 
@@ -106,9 +121,7 @@ impl From<OwnedFd> for crate::net::TcpListener {
     #[inline]
     #[rustdoc_skip_body]
     fn from(owned_fd: OwnedFd) -> Self {
-        Self::from_inner(FromInner::from_inner(FromInner::from_inner(FromInner::from_inner(
-            owned_fd,
-        ))))
+        Self::from_inner(FromInner::from_inner(socket_from_fd(owned_fd)))
     }
 }
 
@@ -129,7 +142,7 @@ impl From<crate::net::UdpSocket> for OwnedFd {
     #[inline]
     #[rustdoc_skip_body]
     fn from(udp_socket: crate::net::UdpSocket) -> OwnedFd {
-        udp_socket.into_inner().into_socket().into_inner().into_inner()
+        socket_into_fd(udp_socket.into_inner().into_socket())
     }
 }
 
@@ -139,10 +152,9 @@ impl From<OwnedFd> for crate::net::UdpSocket {
     #[inline]
     #[rustdoc_skip_body]
     fn from(owned_fd: OwnedFd) -> Self {
-        Self::from_inner(FromInner::from_inner(FromInner::from_inner(FromInner::from_inner(
-            owned_fd,
-        ))))
+        Self::from_inner(FromInner::from_inner(socket_from_fd(owned_fd)))
     }
 }
 
+#[cfg(not(target_os = "ask"))]
 unsafe_impl_fd_asrefs!(net::TcpStream, net::TcpListener, net::UdpSocket);

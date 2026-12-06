@@ -14,17 +14,21 @@ use crate::sys::unsupported;
 
 /// ASK paths are UTF-8.
 fn text(path: &Path) -> io::Result<&str> {
-    path.to_str().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidFilename))
+    path.to_str()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidFilename))
 }
 
 /// Reads a variable-length runtime string, growing the buffer until it fits.
-pub(crate) fn read_string(read: impl Fn(&mut [u8]) -> askrust::Result<usize>) -> io::Result<String> {
+pub(crate) fn read_string(
+    read: impl Fn(&mut [u8]) -> askrust::Result<usize>,
+) -> io::Result<String> {
     let mut buffer = Vec::new();
     loop {
         let length = read(&mut buffer).map_err(ask_error)?;
         if length <= buffer.len() {
             buffer.truncate(length);
-            return String::from_utf8(buffer).map_err(|_| io::Error::from(io::ErrorKind::InvalidData));
+            return String::from_utf8(buffer)
+                .map_err(|_| io::Error::from(io::ErrorKind::InvalidData));
         }
         buffer.resize(length, 0);
     }
@@ -136,9 +140,14 @@ fn protocol_ns_from_system_time(time: SystemTime) -> io::Result<i64> {
         Ok(after) => i128::try_from(after.as_nanos()).ok(),
         Err(before) => i128::try_from(before.as_nanos()).ok().map(|n| -n),
     };
-    nanoseconds.and_then(|n| i64::try_from(n).ok()).ok_or_else(|| {
-        io::const_error!(io::ErrorKind::InvalidInput, "fs: timestamp beyond the protocol range")
-    })
+    nanoseconds
+        .and_then(|n| i64::try_from(n).ok())
+        .ok_or_else(|| {
+            io::const_error!(
+                io::ErrorKind::InvalidInput,
+                "fs: timestamp beyond the protocol range"
+            )
+        })
 }
 
 impl FileAttr {
@@ -155,11 +164,15 @@ impl FileAttr {
     }
 
     pub fn perm(&self) -> FilePermissions {
-        FilePermissions { mode: self.metadata.mode & MODE_PERMISSIONS }
+        FilePermissions {
+            mode: self.metadata.mode & MODE_PERMISSIONS,
+        }
     }
 
     pub fn file_type(&self) -> FileType {
-        FileType { kind: self.metadata.kind }
+        FileType {
+            kind: self.metadata.kind,
+        }
     }
 
     pub fn modified(&self) -> io::Result<SystemTime> {
@@ -232,18 +245,24 @@ pub struct File {
 impl File {
     fn from_raw(fd: i32) -> File {
         // SAFETY: the runtime returned a newly bound descriptor owned by the caller.
-        File { descriptor: unsafe { crate::sys::fd::FileDesc::from_raw_fd(fd) } }
+        File {
+            descriptor: unsafe { crate::sys::fd::FileDesc::from_raw_fd(fd) },
+        }
     }
 
     pub fn open(path: &Path, opts: &OpenOptions) -> io::Result<File> {
-        askrust::fs::open(text(path)?, opts.flags).map(File::from_raw).map_err(ask_error)
+        askrust::fs::open(text(path)?, opts.flags)
+            .map(File::from_raw)
+            .map_err(ask_error)
     }
 
     pub fn as_raw_fd(&self) -> i32 {
         self.descriptor.as_raw_fd()
     }
     pub fn file_attr(&self) -> io::Result<FileAttr> {
-        askrust::fs::fd_metadata(self.as_raw_fd()).map(FileAttr::from_metadata).map_err(ask_error)
+        askrust::fs::fd_metadata(self.as_raw_fd())
+            .map(FileAttr::from_metadata)
+            .map_err(ask_error)
     }
     pub fn fsync(&self) -> io::Result<()> {
         self.descriptor.flush()
@@ -281,9 +300,10 @@ impl File {
     pub fn seek(&self, position: SeekFrom) -> io::Result<u64> {
         use askrust::fs::whence;
         let (whence, offset) = match position {
-            SeekFrom::Start(offset) => {
-                (whence::START, i64::try_from(offset).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?)
-            }
+            SeekFrom::Start(offset) => (
+                whence::START,
+                i64::try_from(offset).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?,
+            ),
             SeekFrom::Current(delta) => (whence::CURRENT, delta),
             SeekFrom::End(delta) => (whence::END, delta),
         };
@@ -296,7 +316,9 @@ impl File {
         self.seek(SeekFrom::Current(0))
     }
     pub fn duplicate(&self) -> io::Result<Self> {
-        self.descriptor.try_clone().map(|descriptor| Self { descriptor })
+        self.descriptor
+            .try_clone()
+            .map(|descriptor| Self { descriptor })
     }
     pub fn set_permissions(&self, permissions: FilePermissions) -> io::Result<()> {
         askrust::fs::fd_chmod(self.as_raw_fd(), permissions.mode).map_err(ask_error)
@@ -311,10 +333,14 @@ impl File {
         unsupported()
     }
     pub fn try_lock(&self) -> Result<(), crate::fs::TryLockError> {
-        Err(crate::fs::TryLockError::Error(io::Error::from(io::ErrorKind::Unsupported)))
+        Err(crate::fs::TryLockError::Error(io::Error::from(
+            io::ErrorKind::Unsupported,
+        )))
     }
     pub fn try_lock_shared(&self) -> Result<(), crate::fs::TryLockError> {
-        Err(crate::fs::TryLockError::Error(io::Error::from(io::ErrorKind::Unsupported)))
+        Err(crate::fs::TryLockError::Error(io::Error::from(
+            io::ErrorKind::Unsupported,
+        )))
     }
     pub fn unlock(&self) -> io::Result<()> {
         unsupported()
@@ -342,7 +368,9 @@ impl crate::sys::FromInner<crate::sys::fd::FileDesc> for File {
 }
 impl crate::fmt::Debug for File {
     fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
-        f.debug_struct("File").field("fd", &self.as_raw_fd()).finish()
+        f.debug_struct("File")
+            .field("fd", &self.as_raw_fd())
+            .finish()
     }
 }
 
@@ -353,12 +381,18 @@ pub struct Dir {
 
 impl Dir {
     fn runtime(&self) -> askrust::fs::Dir {
-        askrust::fs::Dir { fd: self.file.as_raw_fd(), provider: self.provider }
+        askrust::fs::Dir {
+            fd: self.file.as_raw_fd(),
+            provider: self.provider,
+        }
     }
 
     pub fn open(path: &Path, opts: &OpenOptions) -> io::Result<Self> {
         let dir = askrust::fs::dir_open(text(path)?, opts.flags).map_err(ask_error)?;
-        Ok(Dir { file: File::from_raw(dir.fd), provider: dir.provider })
+        Ok(Dir {
+            file: File::from_raw(dir.fd),
+            provider: dir.provider,
+        })
     }
 
     pub fn open_for_traversal(path: &Path) -> io::Result<Self> {
@@ -368,7 +402,10 @@ impl Dir {
     }
 
     pub fn duplicate(&self) -> io::Result<Self> {
-        Ok(Dir { file: self.file.duplicate()?, provider: self.provider })
+        Ok(Dir {
+            file: self.file.duplicate()?,
+            provider: self.provider,
+        })
     }
 
     pub fn open_file(&self, path: &Path, opts: &OpenOptions) -> io::Result<File> {
@@ -380,7 +417,10 @@ impl Dir {
     pub fn open_dir(&self, path: &Path, opts: &OpenOptions) -> io::Result<Self> {
         let fd = askrust::fs::dir_open_at(self.runtime(), text(path)?, opts.flags, true)
             .map_err(ask_error)?;
-        Ok(Dir { file: File::from_raw(fd), provider: self.provider })
+        Ok(Dir {
+            file: File::from_raw(fd),
+            provider: self.provider,
+        })
     }
 
     pub fn self_metadata(&self) -> io::Result<FileAttr> {
@@ -440,20 +480,30 @@ impl Dir {
 
 impl crate::fmt::Debug for Dir {
     fn fmt(&self, f: &mut crate::fmt::Formatter<'_>) -> crate::fmt::Result {
-        f.debug_struct("Dir").field("fd", &self.file.as_raw_fd()).finish()
+        f.debug_struct("Dir")
+            .field("fd", &self.file.as_raw_fd())
+            .finish()
     }
 }
 
 #[derive(Debug)]
-pub struct DirBuilder {}
+pub struct DirBuilder {
+    mode: u32,
+}
 
 impl DirBuilder {
     pub fn new() -> DirBuilder {
-        DirBuilder {}
+        DirBuilder {
+            mode: askrust::fs::directory_mode::DEFAULT,
+        }
+    }
+
+    pub fn set_mode(&mut self, mode: u32) {
+        self.mode = mode;
     }
 
     pub fn mkdir(&self, path: &Path) -> io::Result<()> {
-        askrust::fs::mkdir(text(path)?).map_err(ask_error)
+        askrust::fs::mkdir(text(path)?, self.mode).map_err(ask_error)
     }
 }
 
@@ -461,18 +511,18 @@ impl DirBuilder {
 struct Listing(u64);
 
 impl Listing {
-    fn next_entry(&self) -> io::Result<Option<(String, u8)>> {
+    fn next_entry(&self) -> io::Result<Option<(String, askrust::fs::DirEntry)>> {
         let mut buffer = Vec::new();
         loop {
             match askrust::fs::read_dir_next(self.0, &mut buffer).map_err(ask_error)? {
                 None => return Ok(None),
-                Some((length, kind)) if length <= buffer.len() => {
-                    buffer.truncate(length);
+                Some(entry) if entry.name_len <= buffer.len() => {
+                    buffer.truncate(entry.name_len);
                     let name = String::from_utf8(buffer)
                         .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
-                    return Ok(Some((name, kind)));
+                    return Ok(Some((name, entry)));
                 }
-                Some((length, _)) => buffer.resize(length, 0),
+                Some(entry) => buffer.resize(entry.name_len, 0),
             }
         }
     }
@@ -512,9 +562,12 @@ impl Iterator for ReadDir {
             return None;
         }
         match self.listing.next_entry() {
-            Ok(Some((name, kind))) => {
-                Some(Ok(DirEntry { path: self.root.join(&name), name: OsString::from(name), kind }))
-            }
+            Ok(Some((name, entry))) => Some(Ok(DirEntry {
+                path: self.root.join(&name),
+                name: OsString::from(name),
+                kind: entry.kind,
+                node_id: entry.node_id,
+            })),
             Ok(None) => {
                 self.exhausted = true;
                 None
@@ -531,9 +584,14 @@ pub struct DirEntry {
     path: PathBuf,
     name: OsString,
     kind: u8,
+    node_id: u64,
 }
 
 impl DirEntry {
+    pub(crate) fn node_id(&self) -> u64 {
+        self.node_id
+    }
+
     pub fn path(&self) -> PathBuf {
         self.path.clone()
     }
@@ -553,7 +611,11 @@ impl DirEntry {
 
 pub fn readdir(path: &Path) -> io::Result<ReadDir> {
     let handle = askrust::fs::read_dir(text(path)?).map_err(ask_error)?;
-    Ok(ReadDir { listing: Listing(handle), root: path.to_path_buf(), exhausted: false })
+    Ok(ReadDir {
+        listing: Listing(handle),
+        root: path.to_path_buf(),
+        exhausted: false,
+    })
 }
 
 pub fn unlink(path: &Path) -> io::Result<()> {
@@ -608,11 +670,15 @@ pub fn link(original: &Path, link: &Path) -> io::Result<()> {
 }
 
 pub fn stat(path: &Path) -> io::Result<FileAttr> {
-    askrust::fs::metadata(text(path)?, false).map(FileAttr::from_metadata).map_err(ask_error)
+    askrust::fs::metadata(text(path)?, false)
+        .map(FileAttr::from_metadata)
+        .map_err(ask_error)
 }
 
 pub fn lstat(path: &Path) -> io::Result<FileAttr> {
-    askrust::fs::metadata(text(path)?, true).map(FileAttr::from_metadata).map_err(ask_error)
+    askrust::fs::metadata(text(path)?, true)
+        .map(FileAttr::from_metadata)
+        .map_err(ask_error)
 }
 
 pub fn set_perm(path: &Path, perm: FilePermissions) -> io::Result<()> {

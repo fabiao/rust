@@ -33,20 +33,25 @@ pub(crate) fn cleanup() {
 
 pub(crate) async fn drain() -> io::Result<()> {
     let buffer = io::take_stdout_buffer()?;
-    askrust::fd::write_all(STDOUT, &buffer).await.map_err(ask_error)
+    askrust::fd::write_all(STDOUT, &buffer)
+        .await
+        .map_err(ask_error)
 }
 
 impl io::Read for Stdin {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        askrust::fd::read(STDIN, bytes).map_err(ask_error)
+        askrust::fd::read(STDIN, bytes, None).map_err(ask_error)
     }
     fn read_buf(&mut self, cursor: io::BorrowedCursor<'_, u8>) -> io::Result<()> {
-        io::default_read_buf(|bytes| askrust::fd::read(STDIN, bytes).map_err(ask_error), cursor)
+        io::default_read_buf(
+            |bytes| askrust::fd::read(STDIN, bytes, None).map_err(ask_error),
+            cursor,
+        )
     }
 }
 impl io::Write for Stdout {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        askrust::fd::write(STDOUT, bytes).map_err(ask_error)
+        askrust::fd::write(STDOUT, bytes, None).map_err(ask_error)
     }
     fn flush(&mut self) -> io::Result<()> {
         askrust::fd::flush(STDOUT).map_err(ask_error)
@@ -54,7 +59,7 @@ impl io::Write for Stdout {
 }
 impl io::Write for Stderr {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        askrust::fd::write(STDERR, bytes).map_err(ask_error)
+        askrust::fd::write(STDERR, bytes, None).map_err(ask_error)
     }
     fn flush(&mut self) -> io::Result<()> {
         askrust::fd::flush(STDERR).map_err(ask_error)

@@ -15,10 +15,10 @@ impl FileDesc {
         self.try_clone()
     }
     pub fn read(&self, output: &mut [u8]) -> io::Result<usize> {
-        askrust::fd::read(self.as_raw_fd(), output).map_err(crate::sys::pal::ask_error)
+        askrust::fd::read(self.as_raw_fd(), output, None).map_err(crate::sys::pal::ask_error)
     }
     pub fn write(&self, input: &[u8]) -> io::Result<usize> {
-        askrust::fd::write(self.as_raw_fd(), input).map_err(crate::sys::pal::ask_error)
+        askrust::fd::write(self.as_raw_fd(), input, None).map_err(crate::sys::pal::ask_error)
     }
     pub fn flush(&self) -> io::Result<()> {
         askrust::fd::flush(self.as_raw_fd()).map_err(crate::sys::pal::ask_error)
