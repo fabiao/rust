@@ -4,9 +4,11 @@ pub(crate) fn opts() -> TargetOptions {
     TargetOptions {
         os: Os::Ask,
         executables: true,
-        // Static, non-PIE binaries: the ask kernel's ELF loader maps PT_LOAD
-        // segments verbatim and applies no relocations.
-        dynamic_linking: false,
+        // Executables stay static and non-PIE: the ask kernel's ELF loader
+        // maps their PT_LOAD segments verbatim. Shared objects (cdylib/dylib)
+        // are loaded and relocated by askdl inside the process, binding their
+        // C and `__askrust_*` imports to the resident `libc.so`.
+        dynamic_linking: true,
         position_independent_executables: false,
         static_position_independent_executables: false,
         linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),

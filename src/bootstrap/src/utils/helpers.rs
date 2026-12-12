@@ -238,7 +238,9 @@ pub fn use_host_linker(target: TargetSelection) -> bool {
         || target.contains("fuchsia")
         || target.contains("bpf")
         || target.contains("switch")
-        || target.contains("l4re"))
+        || target.contains("l4re")
+        // ASK links its shared objects with the target's own rust-lld.
+        || target.contains("-ask"))
 }
 
 pub fn target_supports_cranelift_backend(target: TargetSelection) -> bool {
