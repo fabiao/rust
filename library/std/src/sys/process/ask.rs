@@ -8,14 +8,14 @@ use super::CommandEnvs;
 use super::env::{CommandEnv, CommandResolvedEnvs};
 use crate::ffi::{OsStr, OsString};
 use crate::num::NonZeroI32;
+use crate::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use crate::path::Path;
 use crate::process::StdioPipes;
-use crate::os::fd::{FromRawFd, OwnedFd};
-use crate::sys::FromInner;
 use crate::sys::fd::FileDesc;
 use crate::sys::fs::File;
 use crate::sys::pal::{self, ask_error};
 use crate::sys::pipe::Pipe;
+use crate::sys::{AsInner, FromInner, IntoInner};
 use crate::{fmt, io};
 
 pub type EnvKey = OsString;
@@ -140,7 +140,8 @@ impl Command {
 
         let directory = match self.cwd.as_ref() {
             Some(dir) => Some(
-                dir.to_str().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidFilename))?,
+                dir.to_str()
+                    .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidFilename))?,
             ),
             None => None,
         };
@@ -163,7 +164,13 @@ impl Command {
             stdout: stdout.parent.take(),
             stderr: stderr.parent.take(),
         };
-        Ok((Process { child, status: None }, pipes))
+        Ok((
+            Process {
+                child,
+                status: None,
+            },
+            pipes,
+        ))
     }
 }
 
@@ -188,7 +195,10 @@ fn pack_env_pairs(pairs: &[(OsString, OsString)]) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     for (key, value) in pairs {
         if key.as_encoded_bytes().is_empty()
-            || key.as_encoded_bytes().iter().any(|byte| *byte == 0 || *byte == b'=')
+            || key
+                .as_encoded_bytes()
+                .iter()
+                .any(|byte| *byte == 0 || *byte == b'=')
             || value.as_encoded_bytes().contains(&0)
         {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
@@ -244,7 +254,11 @@ fn plan_stdio(spec: Stdio, target: i32) -> io::Result<StdioPlan> {
         Stdio::Fd(fd) => fd.as_raw_fd(),
         Stdio::Null | Stdio::MakePipe => return Err(pal::unsupported_err()),
     };
-    Ok(StdioPlan { source, _owned: Some(spec), parent })
+    Ok(StdioPlan {
+        source,
+        _owned: Some(spec),
+        parent,
+    })
 }
 
 impl From<Pipe> for Stdio {
@@ -259,6 +273,49 @@ impl From<OwnedFd> for crate::process::Stdio {
         Self::from_inner(Stdio::Fd(FileDesc::from_inner(fd)))
     }
 }
+
+macro_rules! child_pipe_fd {
+    ($pipe:ty) => {
+        #[stable(feature = "io_safety", since = "1.63.0")]
+        impl AsFd for $pipe {
+            fn as_fd(&self) -> BorrowedFd<'_> {
+                self.as_inner().as_fd()
+            }
+        }
+
+        #[stable(feature = "process_extensions", since = "1.2.0")]
+        impl AsRawFd for $pipe {
+            fn as_raw_fd(&self) -> RawFd {
+                self.as_inner().as_raw_fd()
+            }
+        }
+
+        #[stable(feature = "into_raw_os", since = "1.4.0")]
+        impl IntoRawFd for $pipe {
+            fn into_raw_fd(self) -> RawFd {
+                OwnedFd::from(self).into_raw_fd()
+            }
+        }
+
+        #[stable(feature = "io_safety", since = "1.63.0")]
+        impl From<$pipe> for OwnedFd {
+            fn from(pipe: $pipe) -> Self {
+                pipe.into_inner().into_inner()
+            }
+        }
+
+        #[stable(feature = "child_stream_from_fd", since = "1.74.0")]
+        impl From<OwnedFd> for $pipe {
+            fn from(fd: OwnedFd) -> Self {
+                Self::from_inner(Pipe::from_inner(fd))
+            }
+        }
+    };
+}
+
+child_pipe_fd!(crate::process::ChildStdin);
+child_pipe_fd!(crate::process::ChildStdout);
+child_pipe_fd!(crate::process::ChildStderr);
 
 impl From<io::Stdout> for Stdio {
     fn from(_: io::Stdout) -> Stdio {
@@ -291,16 +348,25 @@ impl fmt::Debug for Command {
 pub struct ExitStatus(askrust::process::Outcome);
 
 impl Default for ExitStatus {
-    fn default() -> Self { Self(askrust::process::Outcome::raw_exit(0)) }
+    fn default() -> Self {
+        Self(askrust::process::Outcome::raw_exit(0))
+    }
 }
 
 impl ExitStatus {
     pub fn exit_ok(&self) -> Result<(), ExitStatusError> {
-        if self.0.is_success() { Ok(()) } else { Err(ExitStatusError(*self)) }
+        if self.0.is_success() {
+            Ok(())
+        } else {
+            Err(ExitStatusError(*self))
+        }
     }
 
     pub fn code(&self) -> Option<i32> {
-        self.0.raw_exit_value().and_then(|value| u32::try_from(value).ok()).map(|value| value as i32)
+        self.0
+            .raw_exit_value()
+            .and_then(|value| u32::try_from(value).ok())
+            .map(|value| value as i32)
     }
 }
 
@@ -382,7 +448,8 @@ impl Process {
         if let Some(status) = self.status {
             return Ok(status);
         }
-        let status = ExitStatus(askrust::process::wait(self.child, nonblocking).map_err(ask_error)?);
+        let status =
+            ExitStatus(askrust::process::wait(self.child, nonblocking).map_err(ask_error)?);
         self.status = Some(status);
         Ok(status)
     }
