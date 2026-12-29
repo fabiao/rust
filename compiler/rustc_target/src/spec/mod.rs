@@ -1542,6 +1542,7 @@ supported_targets! {
     ("x86_64-unknown-motor", x86_64_unknown_motor),
 
     ("x86_64-unknown-ask", x86_64_unknown_ask),
+    ("aarch64-unknown-ask", aarch64_unknown_ask),
 
     ("x86_64-unikraft-linux-musl", x86_64_unikraft_linux_musl),
 
