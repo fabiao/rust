@@ -368,6 +368,10 @@ impl ExitStatus {
             .and_then(|value| u32::try_from(value).ok())
             .map(|value| value as i32)
     }
+
+    pub fn exit_code(self) -> Option<ExitCode> {
+        self.code().map(ExitCode)
+    }
 }
 
 impl fmt::Display for ExitStatus {
