@@ -1,4 +1,4 @@
-error[E0369]: binary operation `==` cannot be applied to type `&Error`
+error[E0369]: cannot compare `&Error`
   --> $DIR/derives-span-PartialEq.rs:9:9
    |
 LL | #[derive(PartialEq)]
@@ -8,17 +8,17 @@ LL |         x: Error,
    |         ^^^^^^^^
    |
 note: an implementation of `PartialEq` might be missing for `Error`
-  --> $DIR/derives-span-PartialEq.rs:4:1
+  --> $DIR/derives-span-PartialEq.rs:4:8
    |
 LL | struct Error;
-   | ^^^^^^^^^^^^ must implement `PartialEq`
+   |        ^^^^^ must implement `PartialEq`
 help: consider annotating `Error` with `#[derive(PartialEq)]`
    |
 LL + #[derive(PartialEq)]
 LL | struct Error;
    |
 
-error[E0369]: binary operation `==` cannot be applied to type `&Error`
+error[E0369]: cannot compare `&Error`
   --> $DIR/derives-span-PartialEq.rs:16:9
    |
 LL | #[derive(PartialEq)]
@@ -28,17 +28,17 @@ LL |         Error,
    |         ^^^^^
    |
 note: an implementation of `PartialEq` might be missing for `Error`
-  --> $DIR/derives-span-PartialEq.rs:4:1
+  --> $DIR/derives-span-PartialEq.rs:4:8
    |
 LL | struct Error;
-   | ^^^^^^^^^^^^ must implement `PartialEq`
+   |        ^^^^^ must implement `PartialEq`
 help: consider annotating `Error` with `#[derive(PartialEq)]`
    |
 LL + #[derive(PartialEq)]
 LL | struct Error;
    |
 
-error[E0369]: binary operation `==` cannot be applied to type `Error`
+error[E0369]: cannot compare `Error`
   --> $DIR/derives-span-PartialEq.rs:21:5
    |
 LL | #[derive(PartialEq)]
@@ -48,17 +48,17 @@ LL |     x: Error,
    |     ^^^^^^^^
    |
 note: an implementation of `PartialEq` might be missing for `Error`
-  --> $DIR/derives-span-PartialEq.rs:4:1
+  --> $DIR/derives-span-PartialEq.rs:4:8
    |
 LL | struct Error;
-   | ^^^^^^^^^^^^ must implement `PartialEq`
+   |        ^^^^^ must implement `PartialEq`
 help: consider annotating `Error` with `#[derive(PartialEq)]`
    |
 LL + #[derive(PartialEq)]
 LL | struct Error;
    |
 
-error[E0369]: binary operation `==` cannot be applied to type `Error`
+error[E0369]: cannot compare `Error`
   --> $DIR/derives-span-PartialEq.rs:26:5
    |
 LL | #[derive(PartialEq)]
@@ -68,10 +68,10 @@ LL |     Error,
    |     ^^^^^
    |
 note: an implementation of `PartialEq` might be missing for `Error`
-  --> $DIR/derives-span-PartialEq.rs:4:1
+  --> $DIR/derives-span-PartialEq.rs:4:8
    |
 LL | struct Error;
-   | ^^^^^^^^^^^^ must implement `PartialEq`
+   |        ^^^^^ must implement `PartialEq`
 help: consider annotating `Error` with `#[derive(PartialEq)]`
    |
 LL + #[derive(PartialEq)]

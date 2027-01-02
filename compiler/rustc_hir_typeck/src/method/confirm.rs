@@ -53,7 +53,7 @@ impl<'a, 'tcx> Deref for ConfirmContext<'a, 'tcx> {
 #[derive(Debug)]
 pub(crate) struct ConfirmResult<'tcx> {
     pub callee: MethodCallee<'tcx>,
-    pub illegal_sized_bound: Option<Span>,
+    pub illegal_sized_bound: Option<(Span, DefId)>,
 }
 
 impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
@@ -137,9 +137,8 @@ impl<'a, 'tcx> ConfirmContext<'a, 'tcx> {
         // appropriate hint suggesting to import the trait.
         let filler_args = rcvr_args
             .extend_to(self.tcx, pick.item.def_id, |def, _| self.tcx.mk_param_from_def(def));
-        let illegal_sized_bound = self.clauses_require_illegal_sized_bound(
-            self.tcx.clauses_of(pick.item.def_id).instantiate(self.tcx, filler_args),
-        );
+        let illegal_sized_bound =
+            self.clauses_require_illegal_sized_bound(pick.item.def_id, filler_args);
 
         // Unify the (adjusted) self type with what the method expects.
         //
@@ -234,7 +233,7 @@ impl<'a, 'tcx> ConfirmContext<'a, 'tcx> {
 
                 if unsize {
                     let unsized_ty = if let ty::Array(elem_ty, _) = base_ty.kind() {
-                        Ty::new_slice(self.tcx, *elem_ty)
+                        Ty::new_slice(self.tcx, elem_ty)
                     } else {
                         bug!(
                             "AutorefOrPtrAdjustment's unsize flag should only be set for array ty, found {}",
@@ -250,7 +249,7 @@ impl<'a, 'tcx> ConfirmContext<'a, 'tcx> {
             }
             Some(probe::AutorefOrPtrAdjustment::ToConstPtr) => {
                 target = match target.kind() {
-                    &ty::RawPtr(ty, mutbl) => {
+                    ty::RawPtr(ty, mutbl) => {
                         assert!(mutbl.is_mut());
                         Ty::new_imm_ptr(self.tcx, ty)
                     }
@@ -269,7 +268,7 @@ impl<'a, 'tcx> ConfirmContext<'a, 'tcx> {
                 target = match target.kind() {
                     ty::Adt(pin, args) if self.tcx.is_lang_item(pin.did(), LangItem::Pin) => {
                         let inner_ty = match args[0].expect_ty().kind() {
-                            ty::Ref(_, ty, _) => *ty,
+                            ty::Ref(_, ty, _) => ty,
                             _ => bug!("Expected a reference type for argument to Pin"),
                         };
                         adjustments.push(Adjustment {
@@ -702,8 +701,10 @@ impl<'a, 'tcx> ConfirmContext<'a, 'tcx> {
 
     fn clauses_require_illegal_sized_bound(
         &self,
-        inst_clauses: ty::InstantiatedClauses<'tcx>,
-    ) -> Option<Span> {
+        def_id: DefId,
+        filler_args: ty::GenericArgs<'tcx>,
+    ) -> Option<(Span, DefId)> {
+        let inst_clauses = self.tcx.clauses_of(def_id).instantiate(self.tcx, filler_args);
         let sized_def_id = self.tcx.lang_items().sized_trait()?;
 
         traits::elaborate(
@@ -724,7 +725,7 @@ impl<'a, 'tcx> ConfirmContext<'a, 'tcx> {
             _ => None,
         })
         .find_map(|(trait_pred, span)| match trait_pred.self_ty().kind() {
-            ty::Dynamic(..) => Some(span),
+            ty::Dynamic(..) => Some((span, def_id)),
             _ => None,
         })
     }

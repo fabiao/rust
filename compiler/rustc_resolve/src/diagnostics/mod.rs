@@ -504,7 +504,7 @@ pub(crate) struct LowercaseSelf {
         "try using `Self`",
         code = "Self",
         applicability = "maybe-incorrect",
-        style = "short"
+        style = "label"
     )]
     pub(crate) span: Span,
 }
@@ -518,7 +518,7 @@ pub(crate) struct BindingInNeverPattern {
         "use a wildcard `_` instead",
         code = "_",
         applicability = "machine-applicable",
-        style = "short"
+        style = "label"
     )]
     pub(crate) span: Span,
 }
@@ -1201,13 +1201,22 @@ pub(crate) enum NameDefinedMultipleTimeOldBindingLabel {
 }
 
 #[derive(Diagnostic)]
-#[diag("{$ident_descr} `{$ident}` is private", code = E0603)]
+#[diag("{$ident_descr} `{$ident}` is {$non_exhaustive ->
+    *[false] private
+    [true] non-exhaustive
+}", code = E0603)]
 pub(crate) struct IsPrivate<'a> {
     #[primary_span]
-    #[label("private {$ident_descr}")]
+    #[label(
+        "{$non_exhaustive ->
+            *[false] private
+            [true] non-exhaustive
+        } {$ident_descr}"
+    )]
     pub(crate) span: Span,
     pub(crate) ident_descr: &'a str,
     pub(crate) ident: Ident,
+    pub(crate) non_exhaustive: bool,
 }
 
 #[derive(Diagnostic)]
@@ -1360,7 +1369,12 @@ pub(crate) struct NoteAndRefersToTheItemDefinedHere<'a> {
 }
 
 #[derive(Subdiagnostic)]
-#[suggestion("remove unnecessary import", code = "", applicability = "maybe-incorrect")]
+#[suggestion(
+    "remove unnecessary import",
+    code = "",
+    applicability = "maybe-incorrect",
+    style = "label"
+)]
 pub(crate) struct RemoveUnnecessaryImport {
     #[primary_span]
     pub(crate) span: Span,
@@ -1401,12 +1415,14 @@ pub(crate) struct FoundItemConfigureOut {
 
 pub(crate) enum ItemWas {
     BehindFeature { feature: Symbol, span: Span },
+    BehindMultipleFeatures { features: Vec<(Symbol, Span)>, span: Span },
     CfgOut { span: Span },
 }
 
 impl Subdiagnostic for FoundItemConfigureOut {
     fn add_to_diag(self, diag: &mut Diag<'_>) {
         let mut multispan: MultiSpan = self.span.into();
+        let mut notes = Vec::new();
         match self.item_was {
             ItemWas::BehindFeature { feature, span } => {
                 let value = feature.into_diag_arg(&mut None);
@@ -1415,11 +1431,25 @@ impl Subdiagnostic for FoundItemConfigureOut {
                     .format();
                 multispan.push_span_label(span, msg);
             }
+            ItemWas::BehindMultipleFeatures { features, span } => {
+                let msg = msg!("the item is gated behind multiple features");
+                multispan.push_span_label(span, msg);
+                for (feature, span) in features {
+                    let value = feature.into_diag_arg(&mut None);
+                    let msg = msg!("the item is gated behind the `{$feature}` feature")
+                        .arg("feature", value)
+                        .format();
+                    notes.push((span, msg));
+                }
+            }
             ItemWas::CfgOut { span } => {
                 multispan.push_span_label(span, msg!("the item is gated here"));
             }
         }
         diag.span_note(multispan, msg!("found an item that was configured out"));
+        for (span, msg) in notes {
+            diag.span_note(span, msg);
+        }
     }
 }
 
@@ -1604,7 +1634,12 @@ impl<'a> Diagnostic<'a> for Ambiguity {
 #[derive(Diagnostic)]
 #[diag("lifetime parameter `{$ident}` never used")]
 pub(crate) struct UnusedLifetime {
-    #[suggestion("elide the unused lifetime", code = "", applicability = "machine-applicable")]
+    #[suggestion(
+        "elide the unused lifetime",
+        code = "",
+        applicability = "machine-applicable",
+        style = "label"
+    )]
     pub deletion_span: Option<Span>,
 
     pub ident: Ident,

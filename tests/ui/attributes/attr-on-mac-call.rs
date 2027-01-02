@@ -6,8 +6,7 @@
 
 fn main() {
     #[export_name = "x"]
-    //~^ WARN attribute cannot be used on macro calls
-    //~| WARN previously accepted
+    //~^ ERROR attribute cannot be used on macro calls
     unreachable!();
     #[unsafe(naked)]
     //~^ WARN attribute cannot be used on macro calls
@@ -150,5 +149,13 @@ fn main() {
         let expressions @ r#in @ doc @ attributes @ at = home;
     }]
     //~^^^ ERROR attribute value must be a literal
+    unreachable!();
+
+    #[deprecated]
+    //~^ WARN cannot be used on
+    //~| WARN previously accepted
+    #[deprecated]
+    //~^ WARN cannot be used on
+    //~| WARN previously accepted
     unreachable!();
 }

@@ -12,8 +12,8 @@ use tracing::debug;
 
 use crate::{
     Align, BackendLaneCount, BackendRepr, FieldsShape, HasDataLayout, IndexSlice, IndexVec,
-    Integer, LayoutData, NicheOptimizations, NumScalableVectors, ReprOptions, Scalar, Size,
-    StructKind, TargetDataLayout, Variants, WrappingRange,
+    Integer, LayoutData, NicheOptimizations, NumScalableVectors, Primitive, ReprOptions, Scalar,
+    Signedness, Size, StructKind, TargetDataLayout, Variants, WrappingRange,
 };
 
 mod coroutine;
@@ -182,9 +182,16 @@ impl<Cx: HasDataLayout> LayoutCalculator<Cx> {
 
     pub fn layout_of_array_like<FieldIdx: Idx, VariantIdx: Idx, F>(
         &self,
-        element: &LayoutData<FieldIdx, VariantIdx>,
+        element: F,
         count_if_sized: Option<u64>, // None for slices
-    ) -> LayoutCalculatorResult<FieldIdx, VariantIdx, F> {
+    ) -> LayoutCalculatorResult<FieldIdx, VariantIdx, F>
+    where
+        F: AsRef<LayoutData<FieldIdx, VariantIdx>> + fmt::Debug,
+    {
+        if element.as_ref().is_unsized() {
+            return Err(LayoutCalculatorError::UnexpectedUnsized(element));
+        }
+        let element = element.as_ref();
         let count = count_if_sized.unwrap_or(0);
         let size =
             element.size.checked_mul(count, &self.cx).ok_or(LayoutCalculatorError::SizeOverflow)?;
@@ -199,7 +206,7 @@ impl<Cx: HasDataLayout> LayoutCalculator<Cx> {
             size,
             max_repr_align: None,
             unadjusted_abi_align: element.align,
-            repr_c: element.repr_c,
+            trivial_abi: element.trivial_abi && count_if_sized.is_some(),
             randomization_seed: element.randomization_seed.wrapping_add(Hash64::new(count)),
         })
     }
@@ -347,7 +354,7 @@ impl<Cx: HasDataLayout> LayoutCalculator<Cx> {
         variants: &IndexSlice<VariantIdx, IndexVec<FieldIdx, F>>,
         is_enum: bool,
         niche_optimizations: NicheOptimizations,
-        discr_range_of_repr: impl Fn(RangeFrom<i128>, RangeToInclusive<u128>) -> (Integer, bool),
+        discr_range_of_repr: impl Fn(RangeFrom<i128>, RangeToInclusive<u128>) -> (Integer, Signedness),
         discriminants: impl Iterator<Item = (VariantIdx, u128)>,
         always_sized: bool,
     ) -> LayoutCalculatorResult<FieldIdx, VariantIdx, F>
@@ -413,7 +420,7 @@ impl<Cx: HasDataLayout> LayoutCalculator<Cx> {
         F: Deref<Target = &'a LayoutData<FieldIdx, VariantIdx>> + fmt::Debug + Copy,
     {
         let dl = self.cx.data_layout();
-        let mut align = if repr.pack.is_some() { Align::ONE } else { dl.aggregate_align };
+        let mut align = Align::ONE;
         let mut max_repr_align = repr.align;
 
         // If all the non-ZST fields have the same repr and union repr optimizations aren't
@@ -511,8 +518,10 @@ impl<Cx: HasDataLayout> LayoutCalculator<Cx> {
         };
 
         // We also need to check for a `repr(transparent)` wrapper around `repr(C)`
-        let repr_c =
-            repr.c() || (repr.transparent() && only_variant.iter().any(|field| field.repr_c));
+        let trivial_abi = size == Size::ZERO
+            && align == Align::ONE
+            && !repr.c()
+            && (!repr.transparent() || only_variant.iter().all(|field| field.trivial_abi));
 
         let combined_seed = only_variant
             .iter()
@@ -529,7 +538,7 @@ impl<Cx: HasDataLayout> LayoutCalculator<Cx> {
             size: size.align_to(align),
             max_repr_align,
             unadjusted_abi_align,
-            repr_c,
+            trivial_abi,
             randomization_seed: combined_seed,
         })
     }
@@ -566,7 +575,12 @@ impl<Cx: HasDataLayout> LayoutCalculator<Cx> {
         if niche_optimizations == NicheOptimizations::Disabled {
             let hide_niches = |scalar: &mut _| match scalar {
                 Scalar::Initialized { value, valid_range } => {
-                    *valid_range = WrappingRange::full(value.size(dl))
+                    // FIXME: things still seem to work if you let Bool stay here, but that
+                    // creates bool is 0..=255 which is not well formed and probably sketchy.
+                    if *value == Primitive::Bool {
+                        *value = Primitive::Int(Integer::I8, Signedness::Unsigned);
+                    }
+                    *valid_range = WrappingRange::full(value.size(dl));
                 }
                 // Already doesn't have any niches
                 Scalar::Union { .. } => {}
@@ -602,7 +616,7 @@ impl<Cx: HasDataLayout> LayoutCalculator<Cx> {
     {
         let dl = self.cx.data_layout();
         let pack = repr.pack;
-        let mut align = if pack.is_some() { Align::ONE } else { dl.aggregate_align };
+        let mut align = Align::ONE;
         let mut max_repr_align = repr.align;
         let mut in_memory_order: IndexVec<u32, FieldIdx> = fields.indices().collect();
         let optimize_field_order = !repr.inhibit_struct_field_reordering();
@@ -916,7 +930,11 @@ impl<Cx: HasDataLayout> LayoutCalculator<Cx> {
         };
 
         // We also need to check for a `repr(transparent)` wrapper around `repr(C)`
-        let repr_c = repr.c() || (repr.transparent() && fields.iter().any(|field| field.repr_c));
+        let trivial_abi = sized
+            && size == Size::ZERO
+            && align == Align::ONE
+            && !repr.c()
+            && (!repr.transparent() || fields.iter().all(|field| field.trivial_abi));
 
         let seed = field_seed.wrapping_add(repr.field_shuffle_seed);
 
@@ -930,7 +948,7 @@ impl<Cx: HasDataLayout> LayoutCalculator<Cx> {
             size,
             max_repr_align,
             unadjusted_abi_align,
-            repr_c,
+            trivial_abi,
             randomization_seed: seed,
         })
     }
@@ -1029,7 +1047,7 @@ where
         align,
         max_repr_align: None,
         unadjusted_abi_align: elt.align,
-        repr_c: false,
+        trivial_abi: false,
         randomization_seed: elt.randomization_seed.wrapping_add(Hash64::new(count.as_u64())),
     })
 }

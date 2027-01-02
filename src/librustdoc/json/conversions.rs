@@ -361,7 +361,8 @@ fn from_clean_item(item: &clean::Item, renderer: &JsonRenderer<'_>) -> ItemEnum 
         ItemKind::Import(i) => ItemEnum::Use(i.into_json(renderer)),
         ItemKind::Struct(s) => ItemEnum::Struct(s.into_json(renderer)),
         ItemKind::Union(u) => ItemEnum::Union(u.into_json(renderer)),
-        ItemKind::StructField(f) => ItemEnum::StructField(f.into_json(renderer)),
+        // FIXME(unsafe_fields): expose field safety in JSON
+        ItemKind::StructField(f) => ItemEnum::StructField(f.type_.into_json(renderer)),
         ItemKind::Enum(e) => ItemEnum::Enum(e.into_json(renderer)),
         ItemKind::Variant(v) => ItemEnum::Variant(v.into_json(renderer)),
         ItemKind::Function(f) | ItemKind::ForeignFunction(f, _) => ItemEnum::Function(Function {
@@ -388,13 +389,21 @@ fn from_clean_item(item: &clean::Item, renderer: &JsonRenderer<'_>) -> ItemEnum 
             }),
         }),
         ItemKind::Impl(i) => ItemEnum::Impl(i.into_json(renderer)),
-        ItemKind::Static(s) => {
-            ItemEnum::Static(from_clean_static(s, rustc_hir::Safety::Safe, renderer))
-        }
+        ItemKind::Static(s) => ItemEnum::Static(from_clean_static(s, Safety::Safe, None, renderer)),
         ItemKind::ForeignStatic(s, safety) => {
-            ItemEnum::Static(from_clean_static(s, *safety, renderer))
+            let tcx = renderer.tcx;
+            let def_id = item.item_id.expect_def_id().expect_local();
+            let extern_abi =
+                tcx.hir_get_foreign_abi(tcx.local_def_id_to_hir_id(def_id)).into_json(renderer);
+            ItemEnum::Static(from_clean_static(s, *safety, Some(extern_abi), renderer))
         }
-        ItemKind::ForeignType => ItemEnum::ExternType,
+        ItemKind::ForeignType => {
+            let tcx = renderer.tcx;
+            let def_id = item.item_id.expect_def_id().expect_local();
+            let extern_abi =
+                tcx.hir_get_foreign_abi(tcx.local_def_id_to_hir_id(def_id)).into_json(renderer);
+            ItemEnum::ExternType { extern_abi }
+        }
         ItemKind::TypeAlias(t) => ItemEnum::TypeAlias(t.into_json(renderer)),
         // FIXME(generic_const_items): Add support for generic free consts
         ItemKind::Constant(ci) => ItemEnum::Constant {
@@ -930,7 +939,8 @@ impl FromClean<clean::TypeAlias> for TypeAlias {
 
 fn from_clean_static(
     stat: &clean::Static,
-    safety: rustc_hir::Safety,
+    safety: Safety,
+    extern_abi: Option<Abi>,
     renderer: &JsonRenderer<'_>,
 ) -> Static {
     let tcx = renderer.tcx;
@@ -938,10 +948,8 @@ fn from_clean_static(
         type_: stat.type_.as_ref().into_json(renderer),
         is_mutable: stat.mutability == ast::Mutability::Mut,
         is_unsafe: safety.is_unsafe(),
-        expr: stat
-            .expr
-            .map(|e| rendered_const(tcx, tcx.hir_body(e), tcx.hir_body_owner_def_id(e)))
-            .unwrap_or_default(),
+        extern_abi,
+        expr: stat.expr.map(|e| rendered_const(tcx, tcx.hir_body(e), tcx.hir_body_owner_def_id(e))),
     }
 }
 
@@ -1263,19 +1271,20 @@ fn repr_attr(tcx: TyCtxt<'_>, def_id: DefId) -> Attribute {
 fn format_integer_type(it: rustc_abi::IntegerType) -> String {
     use rustc_abi::Integer::*;
     use rustc_abi::IntegerType::*;
+    use rustc_abi::Signedness::*;
     match it {
-        Pointer(true) => "isize",
-        Pointer(false) => "usize",
-        Fixed(I8, true) => "i8",
-        Fixed(I8, false) => "u8",
-        Fixed(I16, true) => "i16",
-        Fixed(I16, false) => "u16",
-        Fixed(I32, true) => "i32",
-        Fixed(I32, false) => "u32",
-        Fixed(I64, true) => "i64",
-        Fixed(I64, false) => "u64",
-        Fixed(I128, true) => "i128",
-        Fixed(I128, false) => "u128",
+        Pointer(Signed) => "isize",
+        Pointer(Unsigned) => "usize",
+        Fixed(I8, Signed) => "i8",
+        Fixed(I8, Unsigned) => "u8",
+        Fixed(I16, Signed) => "i16",
+        Fixed(I16, Unsigned) => "u16",
+        Fixed(I32, Signed) => "i32",
+        Fixed(I32, Unsigned) => "u32",
+        Fixed(I64, Signed) => "i64",
+        Fixed(I64, Unsigned) => "u64",
+        Fixed(I128, Signed) => "i128",
+        Fixed(I128, Unsigned) => "u128",
     }
     .to_owned()
 }
@@ -1283,13 +1292,13 @@ fn format_integer_type(it: rustc_abi::IntegerType) -> String {
 pub(super) fn target(sess: &rustc_session::Session) -> Target {
     // Build a set of which features are enabled on this target
     let globally_enabled_features: FxHashSet<&str> =
-        sess.internal_target_features.iter().map(|name| name.as_str()).collect();
+        sess.rust_target_features.iter().map(|name| name.as_str()).collect();
 
     // Build a map of target feature stability by feature name
     use rustc_target::target_features::Stability;
     let feature_stability: FxHashMap<&str, Stability> = sess
         .target
-        .rust_target_features()
+        .existing_rust_target_features()
         .iter()
         .copied()
         .map(|(name, stability, _)| (name, stability))
@@ -1299,7 +1308,7 @@ pub(super) fn target(sess: &rustc_session::Session) -> Target {
         triple: sess.opts.target_triple.tuple().into(),
         target_features: sess
             .target
-            .rust_target_features()
+            .existing_rust_target_features()
             .iter()
             .copied()
             .filter(|(_, stability, _)| {

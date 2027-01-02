@@ -44,7 +44,7 @@ pub enum Annotatable {
     Item(Box<ast::Item>),
     AssocItem(Box<ast::AssocItem>, AssocCtxt),
     ForeignItem(Box<ast::ForeignItem>),
-    Stmt(Box<ast::Stmt>),
+    Stmt(ast::Stmt),
     Expr(Box<ast::Expr>),
     Arm(ast::Arm),
     ExprField(ast::ExprField),
@@ -168,7 +168,7 @@ impl Annotatable {
 
     pub fn expect_stmt(self) -> ast::Stmt {
         match self {
-            Annotatable::Stmt(stmt) => *stmt,
+            Annotatable::Stmt(stmt) => stmt,
             _ => panic!("expected statement"),
         }
     }
@@ -272,12 +272,12 @@ impl<'cx> MacroExpanderResult<'cx> {
         site_span: Span,
         arm_span: Span,
         macro_ident: Ident,
-    ) -> Self {
+    ) -> Box<dyn MacResult + 'cx> {
         // Emit SEMICOLON_IN_EXPRESSIONS_FROM_MACROS here, rather than the NON_LOCAL version.
         let is_local = true;
         let parser =
             ParserAnyMacro::from_tts(cx, tts, site_span, arm_span, is_local, macro_ident, &[], &[]);
-        ExpandResult::Ready(Box::new(parser))
+        Box::new(parser)
     }
 }
 
@@ -778,7 +778,7 @@ pub struct SyntaxExtension {
     /// List of unstable features that are treated as stable inside this macro.
     pub allow_internal_unstable: Option<Arc<[Symbol]>>,
     /// The macro's stability info.
-    pub stability: Option<Stability>,
+    pub stability: Option<(Stability, Span)>,
     /// The macro's deprecation info.
     pub deprecation: Option<Deprecation>,
     /// Names of helper attributes registered by this macro.
@@ -898,7 +898,7 @@ impl SyntaxExtension {
         let diagnostic_opaque = builtin_name.is_some()
             || (!sess.opts.unstable_opts.macro_backtrace && find_attr!(attrs, Opaque));
 
-        let stability = find_attr!(attrs, Stability { stability, .. } => *stability);
+        let stability = find_attr!(attrs, Stability { stability, span } => (*stability, *span));
 
         if let Some(sp) = find_attr!(attrs, RustcBodyStability{ span, .. } => *span) {
             sess.dcx().emit_err(diagnostics::MacroBodyStability {
@@ -1140,7 +1140,6 @@ pub trait LintStoreExpand {
         sess: &Session,
         features: &Features,
         registered_lint_tools: &RegisteredTools,
-        node_id: NodeId,
         attrs: &[Attribute],
         items: &[Box<Item>],
         name: Symbol,

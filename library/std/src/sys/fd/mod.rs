@@ -7,7 +7,7 @@ cfg_select! {
         pub(crate) mod ask;
         pub use ask::*;
     }
-    any(target_family = "unix", target_os = "wasi") => {
+    any(target_family = "unix", target_os = "wasi", target_os = "web") => {
         mod unix;
         pub use unix::*;
     }

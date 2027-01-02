@@ -23,7 +23,7 @@ use crate::macros::{MacroPosition, rewrite_macro};
 use crate::matches::rewrite_match;
 use crate::overflow::{self, IntoOverflowableItem, OverflowableItem};
 use crate::pairs::{PairParts, rewrite_all_pairs, rewrite_pair};
-use crate::range::rewrite_range;
+use crate::range::{needs_space_after_range, rewrite_range};
 use crate::rewrite::{Rewrite, RewriteContext, RewriteError, RewriteErrorExt, RewriteResult};
 use crate::shape::{Indent, Shape};
 use crate::source_map::{LineRangeUtils, SpanUtils};
@@ -201,7 +201,7 @@ pub(crate) fn format_expr(
         ast::ExprKind::Block(ref block, opt_label) => {
             match expr_type {
                 ExprType::Statement => {
-                    if is_unsafe_block(block) {
+                    if block.is_unsafe() {
                         rewrite_block(block, Some(&expr.attrs), opt_label, context, shape)
                     } else if let Some(rw) =
                         rewrite_empty_block(context, block, Some(&expr.attrs), opt_label, "", shape)
@@ -429,8 +429,11 @@ pub(crate) fn format_expr(
         | ast::ExprKind::Type(..)
         | ast::ExprKind::IncludedBytes(..)
         | ast::ExprKind::OffsetOf(..)
+        | ast::ExprKind::RawHandle(..)
         | ast::ExprKind::UnsafeBinderCast(..)
-        | ast::ExprKind::GcaMacro(..) => {
+        | ast::ExprKind::Gca(..)
+        | ast::ExprKind::Rescope(..)
+        | ast::ExprKind::ViewProjection(..) => {
             // These don't normally occur in the AST because macros aren't expanded. However,
             // rustfmt tries to parse macro arguments when formatting macros, so it's not totally
             // impossible for rustfmt to come across one of these nodes when formatting a file.
@@ -512,33 +515,32 @@ fn rewrite_empty_block(
 }
 
 fn block_prefix(context: &RewriteContext<'_>, block: &ast::Block, shape: Shape) -> RewriteResult {
-    Ok(match block.rules {
-        ast::BlockCheckMode::Unsafe(..) => {
-            let snippet = context.snippet(block.span);
-            let open_pos = snippet.find_uncommented("{").unknown_error()?;
-            // Extract comment between unsafe and block start.
-            let trimmed = &snippet[6..open_pos].trim();
+    Ok(if block.is_unsafe() {
+        let snippet = context.snippet(block.span);
+        let open_pos = snippet.find_uncommented("{").unknown_error()?;
+        // Extract comment between unsafe and block start.
+        let trimmed = &snippet[6..open_pos].trim();
 
-            if !trimmed.is_empty() {
-                // 9 = "unsafe  {".len(), 7 = "unsafe ".len()
-                let budget = shape
-                    .width
-                    .checked_sub(9)
-                    .max_width_error(shape.width, block.span)?;
-                format!(
-                    "unsafe {} ",
-                    rewrite_comment(
-                        trimmed,
-                        true,
-                        Shape::legacy(budget, shape.indent + 7),
-                        context.config,
-                    )?
-                )
-            } else {
-                "unsafe ".to_owned()
-            }
+        if !trimmed.is_empty() {
+            // 9 = "unsafe  {".len(), 7 = "unsafe ".len()
+            let budget = shape
+                .width
+                .checked_sub(9)
+                .max_width_error(shape.width, block.span)?;
+            format!(
+                "unsafe {} ",
+                rewrite_comment(
+                    trimmed,
+                    true,
+                    Shape::legacy(budget, shape.indent + 7),
+                    context.config,
+                )?
+            )
+        } else {
+            "unsafe ".to_owned()
         }
-        ast::BlockCheckMode::Default => String::new(),
+    } else {
+        String::new()
     })
 }
 
@@ -582,13 +584,12 @@ pub(crate) fn rewrite_block_with_visitor(
     visitor.block_indent = shape.indent;
     visitor.is_if_else_block = context.is_if_else_block();
     visitor.is_loop_block = context.is_loop_block();
-    match (block.rules, label) {
-        (ast::BlockCheckMode::Unsafe(..), _) | (ast::BlockCheckMode::Default, Some(_)) => {
-            let snippet = context.snippet(block.span);
-            let open_pos = snippet.find_uncommented("{").unknown_error()?;
-            visitor.last_pos = block.span.lo() + BytePos(open_pos as u32)
-        }
-        (ast::BlockCheckMode::Default, None) => visitor.last_pos = block.span.lo(),
+    if block.is_unsafe() || label.is_some() {
+        let snippet = context.snippet(block.span);
+        let open_pos = snippet.find_uncommented("{").unknown_error()?;
+        visitor.last_pos = block.span.lo() + BytePos(open_pos as u32)
+    } else {
+        visitor.last_pos = block.span.lo()
     }
 
     let inner_attrs = attrs.map(inner_attributes);
@@ -1357,10 +1358,6 @@ pub(crate) fn stmt_is_expr(stmt: &ast::Stmt) -> bool {
     matches!(stmt.kind, ast::StmtKind::Expr(..))
 }
 
-pub(crate) fn is_unsafe_block(block: &ast::Block) -> bool {
-    matches!(block.rules, ast::BlockCheckMode::Unsafe(..))
-}
-
 pub(crate) fn rewrite_literal(
     context: &RewriteContext<'_>,
     token_lit: token::Lit,
@@ -1902,9 +1899,14 @@ fn rewrite_struct_lit<'a>(
                 rewrite_field(context, field, v_shape.sub_width(1, span)?, 0)
             }
             StructLitField::Base(expr) => {
-                // 2 = ..
-                expr.rewrite_result(context, v_shape.offset_left(2, span)?)
-                    .map(|s| format!("..{}", s))
+                // The `..` representing `StructLitField::Base` is kind of like a range
+                let base = if needs_space_after_range(expr) {
+                    ".. "
+                } else {
+                    ".."
+                };
+                expr.rewrite_result(context, v_shape.offset_left(base.len(), span)?)
+                    .map(|s| format!("{}{}", base, s))
             }
             StructLitField::Rest(_) => Ok("..".to_owned()),
         };

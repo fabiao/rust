@@ -1,14 +1,13 @@
 //! Monotonic and wall-clock time for ask.
 //!
-//! `Instant` uses the kernel's calibrated nanosecond monotonic clock.
+//! `now` reads the kernel's calibrated nanosecond monotonic clock.
 //! `SystemTime::now` reads the CMOS-RTC-backed wall clock (`GetWallTimeMs`,
 //! `kernel/src/arch/x86_64/rtc.rs`): not monotonic, UTC milliseconds since
 //! the Unix epoch.
 
-use crate::time::Duration;
+use core::num::niche_types::Nanoseconds;
 
-#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
-pub struct Instant(Duration);
+use crate::time::{Duration, Instant};
 
 /// Signed offset from the Unix epoch; file timestamps and parsed dates may
 /// precede it. `nanos` stays below one second, so field order is time order.
@@ -24,22 +23,11 @@ const NANOS_PER_SEC: u32 = 1_000_000_000;
 const MILLIS_PER_SEC: u64 = 1_000;
 const NANOS_PER_MILLI: u32 = 1_000_000;
 
-impl Instant {
-    pub fn now() -> Instant {
-        Instant(Duration::from_nanos(askrust::time::monotonic_ns()))
-    }
-
-    pub fn checked_sub_instant(&self, other: &Instant) -> Option<Duration> {
-        self.0.checked_sub(other.0)
-    }
-
-    pub fn checked_add_duration(&self, other: &Duration) -> Option<Instant> {
-        Some(Instant(self.0.checked_add(*other)?))
-    }
-
-    pub fn checked_sub_duration(&self, other: &Duration) -> Option<Instant> {
-        Some(Instant(self.0.checked_sub(*other)?))
-    }
+pub fn now() -> Instant {
+    let uptime = Duration::from_nanos(askrust::time::monotonic_ns());
+    // SAFETY: `subsec_nanos` is always below one second.
+    let nanos = unsafe { Nanoseconds::new_unchecked(uptime.subsec_nanos()) };
+    Instant { secs: uptime.as_secs().cast_signed(), nanos }
 }
 
 impl SystemTime {

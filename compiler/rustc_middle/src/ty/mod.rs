@@ -26,7 +26,8 @@ pub use generic_args::{GenericArgKind, TermKind, *};
 pub use generics::*;
 pub use intrinsic::{Intrinsic, IntrinsicDef};
 use rustc_abi::{
-    Align, FieldIdx, Integer, IntegerType, ReprFlags, ReprOptions, ScalableElt, Size, VariantIdx,
+    Align, FieldIdx, Integer, IntegerType, ReprFlags, ReprOptions, ScalableElt, Signedness, Size,
+    VariantIdx,
 };
 use rustc_ast::{self as ast};
 pub use rustc_ast_ir::{Movability, Mutability, try_visit};
@@ -84,12 +85,12 @@ pub use self::pattern::{Pattern, PatternKind};
 pub use self::predicate::{
     AliasTerm, AliasTermKind, ArgOutlivesClause, Clause, ClauseKind, CoercePredicate,
     ExistentialPredicate, ExistentialPredicateStableCmpExt, ExistentialProjection,
-    ExistentialTraitRef, HostEffectClause, NormalizesTo, OutlivesClause, PolyCoercePredicate,
+    ExistentialTraitRef, HostEffectClause, OutlivesClause, PolyCoercePredicate,
     PolyExistentialPredicate, PolyExistentialProjection, PolyExistentialTraitRef,
     PolyProjectionClause, PolyRegionOutlivesClause, PolySubtypePredicate, PolyTraitClause,
     PolyTraitRef, PolyTypeOutlivesClause, Predicate, PredicateKind, ProjectionClause,
-    RegionConstraint, RegionEqPredicate, RegionOutlivesClause, SubtypePredicate, TraitClause,
-    TraitRef, TypeOutlivesClause,
+    RegionConstraint, RegionEqPredicate, RegionOutlivesClause, SelectAssocCandidate,
+    SubtypePredicate, TraitClause, TraitRef, TypeOutlivesClause,
 };
 pub use self::region::{
     EarlyParamRegion, LateParamRegion, LateParamRegionKind, Region, RegionKind, RegionVid,
@@ -105,14 +106,13 @@ pub use self::sty::{
 pub use self::trait_def::TraitDef;
 pub use self::typeck_results::{
     CanonicalUserType, CanonicalUserTypeAnnotation, CanonicalUserTypeAnnotations, IsIdentity,
-    Rust2024IncompatiblePatInfo, SplattedDef, TypeckResults, UserType, UserTypeAnnotationIndex,
-    UserTypeKind,
+    RawHandleData, RawHandleField, Rust2024IncompatiblePatInfo, SplattedDef, TypeckResults,
+    UserType, UserTypeAnnotationIndex, UserTypeKind,
 };
 use crate::diagnostics::{OpaqueHiddenTypeMismatch, TypeMismatchReason};
 use crate::mir::{Body, CoroutineLayout, CoroutineSavedLocal, MirPhase, SourceInfo};
 use crate::query::{IntoQueryKey, Providers};
 use crate::ty;
-use crate::ty::codec::{TyDecoder, TyEncoder};
 pub use crate::ty::diagnostics::*;
 use crate::ty::fast_reject::SimplifiedType;
 use crate::ty::layout::{FnAbiError, LayoutError};
@@ -521,14 +521,14 @@ pub struct CReaderCacheKey {
 /// Use this rather than `TyKind`, whenever possible.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, StableHash)]
 #[rustc_diagnostic_item = "Ty"]
-#[rustc_pass_by_value]
+#[lint::pass_by_value]
 pub struct Ty<'tcx>(Interned<'tcx, WithCachedTypeInfo<TyKind<'tcx>>>);
 
 impl<'tcx> rustc_type_ir::inherent::IntoKind for Ty<'tcx> {
     type Kind = TyKind<'tcx>;
 
     fn kind(self) -> TyKind<'tcx> {
-        *self.kind()
+        self.kind()
     }
 }
 
@@ -638,13 +638,13 @@ impl<'tcx> TypeVisitable<TyCtxt<'tcx>> for Term<'tcx> {
     }
 }
 
-impl<'tcx, E: TyEncoder<'tcx>> Encodable<E> for Term<'tcx> {
+impl<'tcx, E: TyEncoder<Interner = TyCtxt<'tcx>>> Encodable<E> for Term<'tcx> {
     fn encode(&self, e: &mut E) {
         self.kind().encode(e)
     }
 }
 
-impl<'tcx, D: TyDecoder<'tcx>> Decodable<D> for Term<'tcx> {
+impl<'tcx, D: TyDecoder<Interner = TyCtxt<'tcx>>> Decodable<D> for Term<'tcx> {
     fn decode(d: &mut D) -> Self {
         let res: TermKind<'tcx> = Decodable::decode(d);
         res.pack()
@@ -697,7 +697,7 @@ impl<'tcx> Term<'tcx> {
 
     pub fn to_alias_term(self) -> Option<AliasTerm<'tcx>> {
         match self.kind() {
-            TermKind::Ty(ty) => match *ty.kind() {
+            TermKind::Ty(ty) => match ty.kind() {
                 ty::Alias(_, alias_ty) => Some(alias_ty.into()),
                 _ => None,
             },
@@ -1098,7 +1098,7 @@ impl<'tcx> ParamenvBuilder<'tcx> {
 /// environment. `ParamEnv` is the type that represents this information. See the
 /// [dev guide chapter][param_env_guide] for more information.
 ///
-/// [param_env_guide]: https://rustc-dev-guide.rust-lang.org/typing_parameter_envs.html
+/// [param_env_guide]: https://rustc-dev-guide.rust-lang.org/typing-parameter-envs.html
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 #[derive(StableHash, TypeVisitable, TypeFoldable)]
 pub struct ParamEnv<'tcx> {
@@ -1130,7 +1130,7 @@ impl<'tcx> ParamEnv<'tcx> {
     /// to use an empty environment. See the [dev guide section][param_env_guide]
     /// for information on what a `ParamEnv` is and how to acquire one.
     ///
-    /// [param_env_guide]: https://rustc-dev-guide.rust-lang.org/typing_parameter_envs.html
+    /// [param_env_guide]: https://rustc-dev-guide.rust-lang.org/typing-parameter-envs.html
     #[inline]
     pub fn empty() -> Self {
         Self { caller_bounds: ListWithCachedTypeInfo::empty() }
@@ -1238,8 +1238,17 @@ pub struct TypingEnv<'tcx> {
 }
 
 impl<'tcx> rustc_type_ir::inherent::TypingEnv<TyCtxt<'tcx>> for TypingEnv<'tcx> {
-    fn fully_monomorphized() -> Self {
-        Self::fully_monomorphized()
+    fn fully_monomorphized_no_rigid_aliases() -> Self {
+        Self::fully_monomorphized_no_rigid_aliases()
+    }
+
+    fn fully_monomorphized_invalidating_rigid_aliases<T: TypeFoldable<TyCtxt<'tcx>>>(
+        tcx: TyCtxt<'tcx>,
+        value: T,
+    ) -> (Self, Unnormalized<'tcx, T>) {
+        let PseudoCanonicalInput { typing_env, value } =
+            Self::fully_monomorphized_invalidating_rigid_aliases(tcx, value);
+        (typing_env, value)
     }
 
     fn layout_size(self, tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Size {
@@ -1248,8 +1257,8 @@ impl<'tcx> rustc_type_ir::inherent::TypingEnv<TyCtxt<'tcx>> for TypingEnv<'tcx> 
             .size
     }
 
-    fn post_analysis(tcx: TyCtxt<'tcx>, def_id: DefId) -> TypingEnv<'tcx> {
-        Self::post_analysis(tcx, def_id)
+    fn post_analysis_no_rigid_aliases(tcx: TyCtxt<'tcx>, def_id: DefId) -> TypingEnv<'tcx> {
+        Self::post_analysis_no_rigid_aliases(tcx, def_id)
     }
 }
 
@@ -1269,8 +1278,25 @@ impl<'tcx> TypingEnv<'tcx> {
     /// Do not use this for MIR optimizations, as even though they also
     /// use `TypingMode::PostAnalysis`, they may still have where-clauses
     /// in scope.
-    pub fn fully_monomorphized() -> TypingEnv<'tcx> {
+    ///
+    /// Use this when you don't have types/consts from an earlier typing env.
+    /// See [`Self::with_post_analysis_normalized_invalidating_rigid_aliases`].
+    pub fn fully_monomorphized_no_rigid_aliases() -> TypingEnv<'tcx> {
         Self::new(ParamEnv::empty(), TypingMode::Codegen)
+    }
+
+    /// Same typing environment as [`Self::fully_monomorphized_no_rigid_aliases`].
+    /// Use this when you have types/consts from an earlier typing env.
+    /// See [`Self::with_post_analysis_normalized_invalidating_rigid_aliases`].
+    pub fn fully_monomorphized_invalidating_rigid_aliases<T>(
+        tcx: TyCtxt<'tcx>,
+        value: T,
+    ) -> PseudoCanonicalInput<'tcx, Unnormalized<'tcx, T>>
+    where
+        T: TypeFoldable<TyCtxt<'tcx>>,
+    {
+        let typing_env = TypingEnv::fully_monomorphized_no_rigid_aliases();
+        typing_env.as_query_input(ty::set_aliases_to_non_rigid(tcx, value))
     }
 
     /// Create a typing environment for use during analysis outside of a body.
@@ -1310,8 +1336,27 @@ impl<'tcx> TypingEnv<'tcx> {
         }
     }
 
-    pub fn post_analysis(tcx: TyCtxt<'tcx>, def_id: impl IntoQueryKey<DefId>) -> TypingEnv<'tcx> {
+    /// Use this when you don't have types/consts from an earlier typing env.
+    /// See [`Self::with_post_analysis_normalized_invalidating_rigid_aliases`].
+    pub fn post_analysis_no_rigid_aliases(
+        tcx: TyCtxt<'tcx>,
+        def_id: impl IntoQueryKey<DefId>,
+    ) -> TypingEnv<'tcx> {
         TypingEnv::new(tcx.param_env_normalized_for_post_analysis(def_id), TypingMode::PostAnalysis)
+    }
+
+    /// Use this when you have types/consts from an earlier typing env.
+    /// See [`Self::with_post_analysis_normalized_invalidating_rigid_aliases`].
+    pub fn post_analysis_invalidating_rigid_aliases<T>(
+        tcx: TyCtxt<'tcx>,
+        def_id: impl IntoQueryKey<DefId>,
+        value: T,
+    ) -> PseudoCanonicalInput<'tcx, Unnormalized<'tcx, T>>
+    where
+        T: TypeFoldable<TyCtxt<'tcx>>,
+    {
+        let typing_env = TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id);
+        typing_env.as_query_input(ty::set_aliases_to_non_rigid(tcx, value))
     }
 
     pub fn codegen(tcx: TyCtxt<'tcx>, def_id: impl IntoQueryKey<DefId>) -> TypingEnv<'tcx> {
@@ -1575,6 +1620,10 @@ impl VariantDef {
     pub fn has_unsafe_fields(&self) -> bool {
         self.fields.iter().any(|x| x.safety.is_unsafe())
     }
+
+    pub fn find_field_by(&self, f: impl Fn(&FieldDef) -> bool) -> Option<(FieldIdx, &FieldDef)> {
+        self.fields.iter_enumerated().find(|(_, def)| f(def))
+    }
 }
 
 impl PartialEq for VariantDef {
@@ -1794,20 +1843,40 @@ impl<'tcx> TyCtxt<'tcx> {
                     attr::ReprInt(i) => {
                         size = Some(match i {
                             attr::IntType::SignedInt(x) => match x {
-                                ast::IntTy::Isize => IntegerType::Pointer(true),
-                                ast::IntTy::I8 => IntegerType::Fixed(Integer::I8, true),
-                                ast::IntTy::I16 => IntegerType::Fixed(Integer::I16, true),
-                                ast::IntTy::I32 => IntegerType::Fixed(Integer::I32, true),
-                                ast::IntTy::I64 => IntegerType::Fixed(Integer::I64, true),
-                                ast::IntTy::I128 => IntegerType::Fixed(Integer::I128, true),
+                                ast::IntTy::Isize => IntegerType::Pointer(Signedness::Signed),
+                                ast::IntTy::I8 => {
+                                    IntegerType::Fixed(Integer::I8, Signedness::Signed)
+                                }
+                                ast::IntTy::I16 => {
+                                    IntegerType::Fixed(Integer::I16, Signedness::Signed)
+                                }
+                                ast::IntTy::I32 => {
+                                    IntegerType::Fixed(Integer::I32, Signedness::Signed)
+                                }
+                                ast::IntTy::I64 => {
+                                    IntegerType::Fixed(Integer::I64, Signedness::Signed)
+                                }
+                                ast::IntTy::I128 => {
+                                    IntegerType::Fixed(Integer::I128, Signedness::Signed)
+                                }
                             },
                             attr::IntType::UnsignedInt(x) => match x {
-                                ast::UintTy::Usize => IntegerType::Pointer(false),
-                                ast::UintTy::U8 => IntegerType::Fixed(Integer::I8, false),
-                                ast::UintTy::U16 => IntegerType::Fixed(Integer::I16, false),
-                                ast::UintTy::U32 => IntegerType::Fixed(Integer::I32, false),
-                                ast::UintTy::U64 => IntegerType::Fixed(Integer::I64, false),
-                                ast::UintTy::U128 => IntegerType::Fixed(Integer::I128, false),
+                                ast::UintTy::Usize => IntegerType::Pointer(Signedness::Unsigned),
+                                ast::UintTy::U8 => {
+                                    IntegerType::Fixed(Integer::I8, Signedness::Unsigned)
+                                }
+                                ast::UintTy::U16 => {
+                                    IntegerType::Fixed(Integer::I16, Signedness::Unsigned)
+                                }
+                                ast::UintTy::U32 => {
+                                    IntegerType::Fixed(Integer::I32, Signedness::Unsigned)
+                                }
+                                ast::UintTy::U64 => {
+                                    IntegerType::Fixed(Integer::I64, Signedness::Unsigned)
+                                }
+                                ast::UintTy::U128 => {
+                                    IntegerType::Fixed(Integer::I128, Signedness::Unsigned)
+                                }
                             },
                         });
                         ReprFlags::empty()
@@ -1889,6 +1958,13 @@ impl<'tcx> TyCtxt<'tcx> {
             .def_ident_span(def_id)
             .unwrap_or_else(|| bug!("missing ident span for {def_id:?}"));
         Some(Ident::new(def, span))
+    }
+
+    /// Look up a `Span` appropriate for diagnostics to point at when talking about the item behind
+    /// `def_id`.
+    pub fn item_name_span(self, def_id: impl IntoQueryKey<DefId>) -> Span {
+        let def_id = def_id.into_query_key();
+        self.opt_item_ident(def_id).map_or_else(|| self.def_span(def_id), |ident| ident.span)
     }
 
     /// Look up the name and span of a definition.
@@ -2112,7 +2188,7 @@ impl<'tcx> TyCtxt<'tcx> {
             // If we have a `Coroutine` that comes from an coroutine-closure,
             // then it may be a by-move or by-ref body.
             let ty::Coroutine(_, identity_args) =
-                *self.type_of(def_id).instantiate_identity().skip_norm_wip().kind()
+                self.type_of(def_id).instantiate_identity().skip_norm_wip().kind()
             else {
                 unreachable!();
             };
@@ -2345,13 +2421,13 @@ impl<'tcx> TyCtxt<'tcx> {
         self,
         mut ident: Ident,
         scope: DefId,
-        mod_id: LocalModId,
+        mod_id: impl Into<ModId>,
     ) -> (Ident, ModId) {
         let scope = ident
             .span
             .normalize_to_macros_2_0_and_adjust(self.expn_that_defined(scope))
             .and_then(|actual_expansion| actual_expansion.expn_data().parent_module)
-            .unwrap_or(mod_id.to_mod_id());
+            .unwrap_or(mod_id.into());
         (ident, scope)
     }
 
@@ -2545,6 +2621,8 @@ pub fn provide(providers: &mut Providers) {
     super::util::bug::provide(providers);
     *providers = Providers {
         trait_impls_of: trait_def::trait_impls_of_provider,
+        trait_impl_trivially_ground_self_tys:
+            trait_def::trait_impl_trivially_ground_self_tys_provider,
         incoherent_impls: trait_def::incoherent_impls_provider,
         trait_impls_in_crate: trait_def::trait_impls_in_crate_provider,
         traits: trait_def::traits_provider,

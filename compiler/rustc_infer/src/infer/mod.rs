@@ -9,7 +9,8 @@ use lexical_region_resolve::LexicalRegionResolutions;
 pub use lexical_region_resolve::RegionResolutionError;
 pub use opaque_types::{OpaqueTypeStorage, OpaqueTypeStorageEntries, OpaqueTypeTable};
 use region_constraints::{
-    GenericKind, RegionConstraintCollector, RegionConstraintStorage, VarInfos, VerifyBound,
+    GenericKind, RegionConstraintCollector, RegionConstraintData, RegionConstraintStorage,
+    VarInfos, VerifyBound,
 };
 pub use relate::combine::PredicateEmittingRelation;
 use rustc_data_structures::fx::{FxHashSet, FxIndexMap};
@@ -17,6 +18,7 @@ use rustc_data_structures::snapshot_vec as sv;
 use rustc_data_structures::undo_log::{Rollback, UndoLogs};
 use rustc_data_structures::unify::{self as ut, UnifyKey, UnifyValue};
 use rustc_errors::{DiagCtxtHandle, ErrorGuaranteed};
+use rustc_hir::def::Namespace;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir::{self as hir, HirId};
 use rustc_index::IndexVec;
@@ -33,7 +35,7 @@ use rustc_middle::ty::{
     Term, Ty, TyCtxt, TyVid, TypeFoldable, TypeFolder, TypeSuperFoldable, TypeVisitable,
     TypeVisitableExt, TypingEnv, TypingMode, fold_regions,
 };
-use rustc_span::{DUMMY_SP, Span, Symbol, bug};
+use rustc_span::{DUMMY_SP, Ident, Span, Symbol, bug};
 use rustc_type_ir::MayBeErased;
 use snapshot::undo_log::InferCtxtUndoLogs;
 use tracing::{debug, instrument};
@@ -121,7 +123,7 @@ pub struct InferCtxtInner<'tcx> {
     /// Map from floating variable to the origin span it came from, and the HirId that should be
     /// used to lint at that location. This is only used for the FCW for the fallback to `f32`,
     /// so can be removed once the `f32` fallback is removed.
-    float_origin_origin_storage: IndexVec<FloatVid, FloatVariableOrigin>,
+    float_origin_storage: IndexVec<FloatVid, FloatVariableOrigin>,
 
     /// Tracks the set of region variables and the constraints between them.
     ///
@@ -142,11 +144,11 @@ pub struct InferCtxtInner<'tcx> {
     /// ```
     /// In some expression `let x = Foo { ... }`, it will
     /// instantiate the type parameter `T` with a fresh type `$0`. At
-    /// the same time, it will record a region obligation of
+    /// the same time, it will record a type outlives constraints of
     /// `$0: 'static`. This will get checked later by regionck. (We
     /// can't generally check these things right away because we have
     /// to wait until types are resolved.)
-    region_obligations: Vec<TypeOutlivesConstraint<'tcx>>,
+    type_outlives_constraints: Vec<TypeOutlivesConstraint<'tcx>>,
 
     /// The outlives bounds that we assume must hold about placeholders that
     /// come from instantiating the binder of coroutine-witnesses. These bounds
@@ -167,7 +169,7 @@ pub struct InferCtxtInner<'tcx> {
 }
 
 impl<'tcx> InferCtxtInner<'tcx> {
-    fn new() -> InferCtxtInner<'tcx> {
+    fn new(tcx: TyCtxt<'tcx>) -> InferCtxtInner<'tcx> {
         InferCtxtInner {
             undo_log: InferCtxtUndoLogs::default(),
 
@@ -176,9 +178,9 @@ impl<'tcx> InferCtxtInner<'tcx> {
             const_unification_storage: Default::default(),
             int_unification_storage: Default::default(),
             float_unification_storage: Default::default(),
-            float_origin_origin_storage: Default::default(),
-            region_constraint_storage: Some(Default::default()),
-            region_obligations: Default::default(),
+            float_origin_storage: Default::default(),
+            region_constraint_storage: Some(RegionConstraintStorage::new(tcx)),
+            type_outlives_constraints: Default::default(),
             region_assumptions: Default::default(),
             hir_typeck_potentially_region_dependent_goals: Default::default(),
             opaque_type_storage: Default::default(),
@@ -186,8 +188,8 @@ impl<'tcx> InferCtxtInner<'tcx> {
     }
 
     #[inline]
-    pub fn region_obligations(&self) -> &[TypeOutlivesConstraint<'tcx>] {
-        &self.region_obligations
+    pub fn type_outlives_constraints(&self) -> &[TypeOutlivesConstraint<'tcx>] {
+        &self.type_outlives_constraints
     }
 
     #[inline]
@@ -256,12 +258,12 @@ pub struct InferCtxt<'tcx> {
     /// In the new solver its only used inside the InferCtxt's `Drop` implementation:
     /// if we're considering regions, and new opaques are registered, we panic.
     pub considering_regions: bool,
-    /// `-Znext-solver`: Whether this inference context is used by HIR typeck. If so, we
-    /// need to make sure we don't rely on region identity in the trait solver or when
-    /// relating types. This is necessary as borrowck starts by replacing each occurrence of a
-    /// free region with a unique inference variable. If HIR typeck ends up depending on two
-    /// regions being equal we'd get unexpected mismatches between HIR typeck and MIR typeck,
-    /// resulting in an ICE.
+    /// `-Znext-solver`: Whether this inference context should collect
+    /// `potentially_region_dependent_goals`. If we are in HIR typeck, we need to make sure
+    /// we don't rely on region identity in the trait solver or when relating types. This is
+    /// necessary as borrowck starts by replacing each occurrence of a free region with a unique
+    /// inference variable. If HIR typeck ends up depending on two regions being equal we'd get
+    /// unexpected mismatches between HIR typeck and MIR typeck, resulting in an ICE.
     ///
     /// The trait solver sometimes depends on regions being identical. As a concrete example
     /// the trait solver ignores other candidates if one candidate exists without any constraints.
@@ -272,10 +274,16 @@ pub struct InferCtxt<'tcx> {
     /// We handle this by *uniquifying* region when canonicalizing root goals during HIR typeck.
     /// This is still insufficient as inference variables may *hide* region variables, so e.g.
     /// `dyn TwoSuper<?x, ?x>: Super<?x>` may hold but MIR typeck could end up having to prove
-    /// `dyn TwoSuper<&'0 (), &'1 ()>: Super<&'2 ()>` which is now ambiguous. Because of this we
-    /// stash all successfully proven goals which reference inference variables and then reprove
-    /// them after writeback.
-    pub in_hir_typeck: bool,
+    /// `dyn TwoSuper<&'0 (), &'1 ()>: Super<&'2 ()>` which is now ambiguous. Because of this, if
+    /// we encounter any unexpected fulfillment error in borrowck that didn't happen while typeck,
+    /// we redo HIR typeck again with this flag `true` and collect all successfully proven goals
+    /// which reference inference variables and then reprove them with `TypingMode::Borrowck` and
+    /// report fulfillment errors on those goals. We could stash them unconditionally in HIR typeck
+    /// instead of redoing typeck again but we don't to do so purely because of the perf reason. As
+    /// in, collecting them in [`TyCtxt::typeck`] query increases the size of [`ty::TypeckResults`]
+    /// and harms the encode/decode performance of the incremental compilation even though we don't
+    /// need them at all in successful compilation without any error.
+    pub collect_potentially_region_dependent_goals: bool,
 
     /// If set, this flag causes us to skip the 'leak check' during
     /// higher-ranked subtyping operations. This flag is a temporary one used
@@ -573,7 +581,7 @@ impl fmt::Display for FixupError {
     }
 }
 
-/// See the `region_obligations` field for more information.
+/// See the `type_outlives_constraints` field for more information.
 #[derive(Clone, Debug)]
 pub struct TypeOutlivesConstraint<'tcx> {
     pub sub_region: ty::Region<'tcx>,
@@ -585,7 +593,7 @@ pub struct TypeOutlivesConstraint<'tcx> {
 pub struct InferCtxtBuilder<'tcx> {
     tcx: TyCtxt<'tcx>,
     considering_regions: bool,
-    in_hir_typeck: bool,
+    collect_potentially_region_dependent_goals: bool,
     skip_leak_check: bool,
     /// Whether we should use the new trait solver in the local inference context,
     /// which affects things like which solver is used in `predicate_may_hold`.
@@ -599,7 +607,7 @@ impl<'tcx> TyCtxt<'tcx> {
         InferCtxtBuilder {
             tcx: self,
             considering_regions: true,
-            in_hir_typeck: false,
+            collect_potentially_region_dependent_goals: false,
             skip_leak_check: false,
             next_trait_solver: self.next_trait_solver_globally(),
             enable_next_solver_overflow_fcw: true,
@@ -626,8 +634,8 @@ impl<'tcx> InferCtxtBuilder<'tcx> {
         self
     }
 
-    pub fn in_hir_typeck(mut self) -> Self {
-        self.in_hir_typeck = true;
+    pub fn collect_potentially_region_dependent_goals(mut self) -> Self {
+        self.collect_potentially_region_dependent_goals = true;
         self
     }
 
@@ -667,18 +675,32 @@ impl<'tcx> InferCtxtBuilder<'tcx> {
         let InferCtxtBuilder {
             tcx,
             considering_regions,
-            in_hir_typeck,
+            collect_potentially_region_dependent_goals,
             skip_leak_check,
             next_trait_solver,
             enable_next_solver_overflow_fcw,
         } = *self;
+        if collect_potentially_region_dependent_goals {
+            match typing_mode {
+                ty::TypingMode::Typeck { .. } => {}
+                ty::TypingMode::Coherence
+                | ty::TypingMode::PostTypeckThroughBorrowck { .. }
+                | ty::TypingMode::PostBorrowck { .. }
+                | ty::TypingMode::Reflection
+                | ty::TypingMode::PostAnalysis
+                | ty::TypingMode::Codegen
+                | ty::TypingMode::ErasedNotCoherence(_) => unreachable!(
+                    "we should collect potentially region dependent goals only with `TypingMode::Typeck`"
+                ),
+            }
+        }
         InferCtxt {
             tcx,
             typing_mode,
             considering_regions,
-            in_hir_typeck,
+            collect_potentially_region_dependent_goals,
             skip_leak_check,
-            inner: RefCell::new(InferCtxtInner::new()),
+            inner: RefCell::new(InferCtxtInner::new(tcx)),
             lexical_region_resolutions: RefCell::new(None),
             selection_cache: Default::default(),
             evaluation_cache: Default::default(),
@@ -715,6 +737,15 @@ impl<'tcx> InferOk<'tcx, ()> {
 }
 
 impl<'tcx> InferCtxt<'tcx> {
+    /// Finds item with name `item_ident` defined in impl/trait `def_id`
+    /// and return it, or `None`, if no such item was defined there.
+    pub fn associated_value(&self, def_id: DefId, item_ident: Ident) -> Option<ty::AssocItem> {
+        self.tcx
+            .associated_items(def_id)
+            .find_by_ident_and_namespace(self.tcx, item_ident, Namespace::ValueNS, def_id)
+            .copied()
+    }
+
     pub fn dcx(&self) -> DiagCtxtHandle<'_> {
         self.tcx.dcx().into_taintable(&self.tainted_by_errors)
     }
@@ -764,7 +795,7 @@ impl<'tcx> InferCtxt<'tcx> {
     ///
     /// No attempt is made to resolve `vid` to its root variable.
     pub fn float_var_origin(&self, vid: FloatVid) -> FloatVariableOrigin {
-        self.inner.borrow_mut().float_origin_origin_storage[vid]
+        self.inner.borrow_mut().float_origin_storage[vid]
     }
 
     /// Returns the origin of the const variable identified by `vid`
@@ -868,7 +899,7 @@ impl<'tcx> InferCtxt<'tcx> {
         let r_a = self.shallow_resolve(predicate.skip_binder().a);
         let r_b = self.shallow_resolve(predicate.skip_binder().b);
         match (r_a.kind(), r_b.kind()) {
-            (&ty::Infer(ty::TyVar(a_vid)), &ty::Infer(ty::TyVar(b_vid))) => {
+            (ty::Infer(ty::TyVar(a_vid)), ty::Infer(ty::TyVar(b_vid))) => {
                 self.sub_unify_ty_vids_raw(a_vid, b_vid);
                 return Err((a_vid, b_vid));
             }
@@ -955,7 +986,7 @@ impl<'tcx> InferCtxt<'tcx> {
         let mut inner = self.inner.borrow_mut();
         let next_float_var_id = inner.float_unification_table().new_key(ty::FloatVarValue::Unknown);
         let origin = FloatVariableOrigin { span, lint_id };
-        let span_index = inner.float_origin_origin_storage.push(origin);
+        let span_index = inner.float_origin_storage.push(origin);
         debug_assert_eq!(next_float_var_id, span_index);
         Ty::new_float_var(self.tcx, next_float_var_id)
     }
@@ -1103,8 +1134,14 @@ impl<'tcx> InferCtxt<'tcx> {
         let inner = self.inner.borrow();
         assert!(!UndoLogs::<UndoLog<'_>>::in_snapshot(&inner.undo_log));
         let storage = inner.region_constraint_storage.as_ref().expect("regions already resolved");
-        // FIXME(-Zassumptions-on-binders): Handle solver_data
-        assert!(storage.legacy_data.is_empty(), "{:#?}", storage.legacy_data);
+        match &storage.data {
+            RegionConstraintData::Legacy(legacy) => {
+                assert!(legacy.is_empty(), "{legacy:#?}");
+            }
+            RegionConstraintData::Solver(_solver) => {
+                // FIXME(-Zassumptions-on-binders): Handle solver_data
+            }
+        };
         // We clone instead of taking because borrowck still wants to use the
         // inference context after calling this for diagnostics and the new
         // trait solver.
@@ -1134,7 +1171,7 @@ impl<'tcx> InferCtxt<'tcx> {
         let inner = &mut *self.inner.borrow_mut();
         let mut type_variables = inner.type_variable_storage.with_log(&mut inner.undo_log);
         inner.opaque_type_storage.iter_opaque_types().any(|(_, hidden_ty)| {
-            if let ty::Infer(ty::TyVar(hidden_vid)) = *hidden_ty.ty.kind() {
+            if let ty::Infer(ty::TyVar(hidden_vid)) = hidden_ty.ty.kind() {
                 let opaque_sub_vid = type_variables.sub_unification_table_root_var(hidden_vid);
                 if opaque_sub_vid == ty_sub_vid {
                     return true;
@@ -1166,7 +1203,7 @@ impl<'tcx> InferCtxt<'tcx> {
             .opaque_type_storage
             .iter_opaque_types()
             .filter_map(|(key, hidden_ty)| {
-                if let ty::Infer(ty::TyVar(hidden_vid)) = *hidden_ty.ty.kind() {
+                if let ty::Infer(ty::TyVar(hidden_vid)) = hidden_ty.ty.kind() {
                     let opaque_sub_vid = type_variables.sub_unification_table_root_var(hidden_vid);
                     if opaque_sub_vid == ty_sub_vid {
                         return Some(ty::OpaqueAliasTy::new_opaque_from_args(
@@ -1261,68 +1298,66 @@ impl<'tcx> InferCtxt<'tcx> {
     /// type variables. e.g. The field types of a struct. `shallow_resolve` does not recurse into
     /// these nested variables. If that's what you want, use [`deeply_resolve_ignoring_regions`](Self::deeply_resolve_ignoring_regions),
     /// or better [`deeply_resolve_via_unification_table`](rustc_type_ir::InferCtxtLike::deeply_resolve_via_unification_table), if you can, which *does* resolve regions.
+    #[inline]
     pub fn shallow_resolve(&self, ty: Ty<'tcx>) -> Ty<'tcx> {
-        if let ty::Infer(v) = *ty.kind() {
-            match v {
-                ty::TyVar(v) => {
-                    // Not entirely obvious: if `typ` is a type variable,
-                    // it can be resolved to an int/float variable, which
-                    // can then be recursively resolved, hence the
-                    // recursion. Note though that we prevent type
-                    // variables from unifying to other type variables
-                    // directly (though they may be embedded
-                    // structurally), and we prevent cycles in any case,
-                    // so this recursion should always be of very limited
-                    // depth.
-                    //
-                    // Note: if these two lines are combined into one we get
-                    // dynamic borrow errors on `self.inner`.
-                    let (root_vid, value) =
-                        self.inner.borrow_mut().type_variables().probe_with_root_vid(v);
-                    value.known().map_or_else(
-                        || if root_vid == v { ty } else { Ty::new_var(self.tcx, root_vid) },
-                        |t| self.shallow_resolve(t),
-                    )
-                }
+        if let ty::Infer(v) = ty.kind() { self.shallow_resolve_infer(ty, v) } else { ty }
+    }
 
-                ty::IntVar(v) => {
-                    let (root, value) =
-                        self.inner.borrow_mut().int_unification_table().inlined_probe_key_value(v);
-                    match value {
-                        ty::IntVarValue::IntType(ty) => Ty::new_int(self.tcx, ty),
-                        ty::IntVarValue::UintType(ty) => Ty::new_uint(self.tcx, ty),
-                        ty::IntVarValue::Unknown => {
-                            if root == v {
-                                ty
-                            } else {
-                                Ty::new_int_var(self.tcx, root)
-                            }
-                        }
-                    }
-                }
-
-                ty::FloatVar(v) => {
-                    let (root, value) = self
-                        .inner
-                        .borrow_mut()
-                        .float_unification_table()
-                        .inlined_probe_key_value(v);
-                    match value {
-                        ty::FloatVarValue::Known(ty) => Ty::new_float(self.tcx, ty),
-                        ty::FloatVarValue::Unknown => {
-                            if root == v {
-                                ty
-                            } else {
-                                Ty::new_float_var(self.tcx, root)
-                            }
-                        }
-                    }
-                }
-
-                ty::FreshTy(_) | ty::FreshIntTy(_) | ty::FreshFloatTy(_) => ty,
+    fn shallow_resolve_infer(&self, ty: Ty<'tcx>, v: ty::InferTy) -> Ty<'tcx> {
+        match v {
+            ty::TyVar(v) => {
+                // Not entirely obvious: if `typ` is a type variable,
+                // it can be resolved to an int/float variable, which
+                // can then be recursively resolved, hence the
+                // recursion. Note though that we prevent type
+                // variables from unifying to other type variables
+                // directly (though they may be embedded
+                // structurally), and we prevent cycles in any case,
+                // so this recursion should always be of very limited
+                // depth.
+                //
+                // Note: if these two lines are combined into one we get
+                // dynamic borrow errors on `self.inner`.
+                let (root_vid, value) =
+                    self.inner.borrow_mut().type_variables().probe_with_root_vid(v);
+                value.known().map_or_else(
+                    || if root_vid == v { ty } else { Ty::new_var(self.tcx, root_vid) },
+                    |t| self.shallow_resolve(t),
+                )
             }
-        } else {
-            ty
+
+            ty::IntVar(v) => {
+                let (root, value) =
+                    self.inner.borrow_mut().int_unification_table().inlined_probe_key_value(v);
+                match value {
+                    ty::IntVarValue::IntType(ty) => Ty::new_int(self.tcx, ty),
+                    ty::IntVarValue::UintType(ty) => Ty::new_uint(self.tcx, ty),
+                    ty::IntVarValue::Unknown => {
+                        if root == v {
+                            ty
+                        } else {
+                            Ty::new_int_var(self.tcx, root)
+                        }
+                    }
+                }
+            }
+
+            ty::FloatVar(v) => {
+                let (root, value) =
+                    self.inner.borrow_mut().float_unification_table().inlined_probe_key_value(v);
+                match value {
+                    ty::FloatVarValue::Known(ty) => Ty::new_float(self.tcx, ty),
+                    ty::FloatVarValue::Unknown => {
+                        if root == v {
+                            ty
+                        } else {
+                            Ty::new_float_var(self.tcx, root)
+                        }
+                    }
+                }
+            }
+
+            ty::FreshTy(_) | ty::FreshIntTy(_) | ty::FreshFloatTy(_) => ty,
         }
     }
 
@@ -1606,7 +1641,14 @@ impl<'tcx> InferCtxt<'tcx> {
     }
 
     pub fn get_solver_region_constraint(&self) -> SolverRegionConstraint<'tcx> {
-        self.inner.borrow().region_constraint_storage.as_ref().unwrap().solver_data.get_constraint()
+        self.inner
+            .borrow()
+            .region_constraint_storage
+            .as_ref()
+            .unwrap()
+            .data
+            .unwrap_solver()
+            .combined()
     }
 
     pub fn overwrite_solver_region_constraint(&self, constraint: SolverRegionConstraint<'tcx>) {
@@ -1633,7 +1675,7 @@ impl<'tcx> InferCtxt<'tcx> {
     /// closure in the current function, in which case its
     /// `ClosureKind` may not yet be known.
     pub fn closure_kind(&self, closure_ty: Ty<'tcx>) -> Option<ty::ClosureKind> {
-        let unresolved_kind_ty = match *closure_ty.kind() {
+        let unresolved_kind_ty = match closure_ty.kind() {
             ty::Closure(_, args) => args.as_closure().kind_ty(),
             ty::CoroutineClosure(_, args) => args.as_coroutine_closure().kind_ty(),
             _ => bug!("unexpected type {closure_ty}"),
@@ -1898,7 +1940,7 @@ impl<'tcx> InferCtxt<'tcx> {
     /// Given a [`hir::Block`], get the span of its last expression or
     /// statement, peeling off any inner blocks.
     pub fn find_block_span(&self, block: &'tcx hir::Block<'tcx>) -> Span {
-        let block = block.innermost_block();
+        let block = block.innermost_block_for_suggestion();
         if let Some(expr) = &block.expr {
             expr.span
         } else if let Some(stmt) = block.stmts.last() {

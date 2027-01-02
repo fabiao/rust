@@ -195,6 +195,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             infcx: &self.infcx,
             param_env: Some(self.param_env),
             typeck_results: Some(self.typeck_results.borrow()),
+            local_types: Some(self.locals.borrow()),
             diverging_fallback_has_occurred: self.diverging_fallback_has_occurred.get(),
             autoderef_steps: Box::new(|ty| {
                 let mut autoderef = self.autoderef(DUMMY_SP, ty).silence_errors();
@@ -417,7 +418,7 @@ impl<'tcx> HirTyLowerer<'tcx> for FnCtxt<'_, 'tcx> {
 
     fn probe_adt(&self, span: Span, ty: Ty<'tcx>) -> Option<ty::AdtDef<'tcx>> {
         match ty.kind() {
-            ty::Adt(adt_def, _) => Some(*adt_def),
+            ty::Adt(adt_def, _) => Some(adt_def),
             // FIXME(#104767): Should we handle bound regions here?
             ty::Alias(
                 _,
@@ -444,7 +445,7 @@ impl<'tcx> HirTyLowerer<'tcx> for FnCtxt<'_, 'tcx> {
                 ty::AliasTy { kind: ty::Projection { def_id } | ty::Free { def_id }, args, .. },
             ) = ty.kind()
             {
-                self.add_required_obligations_for_hir(span, *def_id, *args, hir_id);
+                self.add_required_obligations_for_hir(span, def_id, args, hir_id);
             }
 
             self.normalize(span, Unnormalized::new_wip(ty))

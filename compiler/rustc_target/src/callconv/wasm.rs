@@ -1,9 +1,9 @@
 use rustc_abi::{
-    BackendRepr, Float, HasDataLayout, Integer, Primitive, Reg, RegKind, TagEncoding,
+    BackendRepr, CanonAbi, Float, HasDataLayout, Integer, Primitive, Reg, RegKind, TagEncoding,
     TyAbiInterface, TyAndLayout, Variants,
 };
 
-use crate::callconv::{ArgAbi, FnAbi};
+use crate::callconv::{ArgAbi, ComputeCallConv};
 
 fn singleton_scalar<'a, Ty, C>(cx: &C, layout: TyAndLayout<'a, Ty>) -> Option<Reg>
 where
@@ -109,10 +109,6 @@ where
     Ty: TyAbiInterface<'a, C> + Copy,
     C: HasDataLayout,
 {
-    if !arg.layout.is_sized() {
-        // Not touching this...
-        return;
-    }
     if arg.layout.pass_indirectly_in_non_rustic_abis(cx) {
         arg.make_indirect();
         return;
@@ -124,19 +120,22 @@ where
 }
 
 /// The purpose of this ABI is to match the C ABI (aka clang) exactly.
-pub(crate) fn compute_abi_info<'a, Ty, C>(cx: &C, fn_abi: &mut FnAbi<'a, Ty>)
+pub(crate) struct WasmCallConv;
+
+impl<'a, Ty, C> ComputeCallConv<'a, Ty, C> for WasmCallConv
 where
     Ty: TyAbiInterface<'a, C> + Copy,
     C: HasDataLayout,
 {
-    if !fn_abi.ret.is_ignore() {
-        classify_ret(cx, &mut fn_abi.ret);
+    fn new(_cx: &C, _conv: CanonAbi, _c_variadic: bool) -> Self {
+        Self
     }
 
-    for arg in fn_abi.args.iter_mut() {
-        if arg.is_ignore() {
-            continue;
-        }
+    fn compute_ret_abi(&mut self, cx: &C, ret: &mut ArgAbi<'a, Ty>) {
+        classify_ret(cx, ret);
+    }
+
+    fn compute_arg_abi(&mut self, cx: &C, arg: &mut ArgAbi<'a, Ty>, _is_vararg: bool) {
         classify_arg(cx, arg);
     }
 }

@@ -56,7 +56,7 @@ pub(super) fn check<'tcx>(
                             if recv.hir_id == use_ctxt.child_id
                                 && matches!(
                                     use_expr.span.ctxt().outer_expn_data().kind,
-                                    ExpnKind::Desugaring(DesugaringKind::ForLoop),
+                                    ExpnKind::Desugaring(DesugaringKind::ForLoop, ..),
                                 ) =>
                         {
                             diag.span_suggestion(
@@ -108,7 +108,7 @@ fn expr_needs_braces_for_const(e: &Expr<'_>) -> bool {
         ExprKind::Lit(_) => false,
         ExprKind::Block(block, None) => {
             // unsafe blocks need braces
-            block.rules != BlockCheckMode::DefaultBlock
+            block.rules != BlockCheckMode::Default
         },
         ExprKind::Path(QPath::Resolved(_, p)) => {
             // path must be a single segment. E.g. Foo::BAR is not allowed

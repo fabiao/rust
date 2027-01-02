@@ -210,7 +210,7 @@ impl<'tcx> Inliner<'tcx> for ForceInliner<'tcx> {
             && callee_body
                 .basic_blocks
                 .iter()
-                .any(|bb| matches!(bb.terminator().kind, TerminatorKind::InlineAsm { .. }))
+                .any(|bb| matches!(bb.terminator.kind, TerminatorKind::InlineAsm { .. }))
         {
             // During the attribute checking stage we allow a callee with no
             // instruction_set assigned to count as compatible with a function that does
@@ -400,7 +400,7 @@ impl<'tcx> Inliner<'tcx> for NormalInliner<'tcx> {
             let blk = &callee_body.basic_blocks[bb];
             checker.visit_basic_block_data(bb, blk);
 
-            let term = blk.terminator();
+            let term = &blk.terminator;
             let caller_attrs = tcx.codegen_fn_attrs(self.caller_def_id());
             if let TerminatorKind::Drop { ref place, target, unwind, replace: _, drop: _ } =
                 term.kind
@@ -459,7 +459,7 @@ impl<'tcx> Inliner<'tcx> for NormalInliner<'tcx> {
 
         let new_calls_count = new_blocks
             .clone()
-            .filter(|&bb| is_call_like(caller_body.basic_blocks[bb].terminator()))
+            .filter(|&bb| is_call_like(&caller_body.basic_blocks[bb].terminator))
             .count();
         if new_calls_count > 1 {
             self.top_down_counter += 1;
@@ -534,12 +534,12 @@ fn resolve_callsite<'tcx, I: Inliner<'tcx>>(
 ) -> Option<CallSite<'tcx>> {
     let tcx = inliner.tcx();
     // Only consider direct calls to functions
-    let terminator = bb_data.terminator();
+    let terminator = &bb_data.terminator;
 
     // FIXME(explicit_tail_calls): figure out if we can inline tail calls
     if let TerminatorKind::Call { ref func, fn_span, .. } = terminator.kind {
         let func_ty = func.ty(caller_body, tcx);
-        if let ty::FnDef(def_id, args) = *func_ty.kind() {
+        if let ty::FnDef(def_id, args) = func_ty.kind() {
             if !inliner.should_inline_for_callee(def_id) {
                 debug!("not enabled");
                 return None;
@@ -620,7 +620,7 @@ fn try_inlining<'tcx, I: Inliner<'tcx>>(
     check_inline::is_inline_valid_on_fn(tcx, callsite.callee.def_id())?;
     check_codegen_attributes(inliner, callsite, callee_attrs)?;
 
-    let terminator = caller_body[callsite.block].terminator.as_ref().unwrap();
+    let terminator = &caller_body[callsite.block].terminator;
     let TerminatorKind::Call { args, destination, .. } = &terminator.kind else { bug!() };
     let destination_ty = destination.ty(&caller_body.local_decls, tcx).ty;
     for arg in args {
@@ -672,7 +672,7 @@ fn try_inlining<'tcx, I: Inliner<'tcx>>(
         let arg_tys = if callee_body.spread_arg.is_some() {
             std::slice::from_ref(&arg_tuple_ty)
         } else {
-            let ty::Tuple(arg_tuple_tys) = *arg_tuple_ty.kind() else {
+            let ty::Tuple(arg_tuple_tys) = arg_tuple_ty.kind() else {
                 bug!("Closure arguments are not passed as a tuple");
             };
             arg_tuple_tys.as_slice()
@@ -745,8 +745,7 @@ fn check_mir_is_available<'tcx, I: Inliner<'tcx>>(
             debug!("still needs substitution");
             return Err("implementation limitation -- HACK for dropping polymorphic type");
         }
-        InstanceKind::Shim(ShimKind::AsyncDropGlue(_, ty))
-        | InstanceKind::Shim(ShimKind::AsyncDropGlueCtor(_, ty)) => {
+        InstanceKind::Shim(ShimKind::AsyncDropGlue(_, ty) | ShimKind::AsyncDropGlueCtor(_, ty)) => {
             return if ty.still_further_specializable() {
                 Err("still needs substitution")
             } else {
@@ -765,16 +764,20 @@ fn check_mir_is_available<'tcx, I: Inliner<'tcx>>(
         // not get any optimizations run on it. Any subsequent inlining may cause cycles, but we
         // do not need to catch this here, we can wait until the inliner decides to continue
         // inlining a second time.
-        InstanceKind::Shim(ShimKind::VTable(_))
-        | InstanceKind::Shim(ShimKind::Reify(..))
-        | InstanceKind::Shim(ShimKind::FnPtr(..))
-        | InstanceKind::Shim(ShimKind::ClosureOnce { .. })
-        | InstanceKind::Shim(ShimKind::ConstructCoroutineInClosure { .. })
-        | InstanceKind::Shim(ShimKind::DropGlue(..))
-        | InstanceKind::Shim(ShimKind::Clone(..))
-        | InstanceKind::Shim(ShimKind::ThreadLocal(..))
-        | InstanceKind::Shim(ShimKind::FnAddrAsPtr(..))
-        | InstanceKind::Shim(ShimKind::FnPtrFromPtr(..)) => return Ok(()),
+        InstanceKind::Shim(
+            ShimKind::VTable(_)
+            | ShimKind::Reify(..)
+            | ShimKind::FnPtr(..)
+            | ShimKind::ClosureOnce { .. }
+            | ShimKind::ConstructCoroutineInClosure { .. }
+            | ShimKind::DropGlue(..)
+            | ShimKind::Clone(..)
+            | ShimKind::ThreadLocal(..)
+            | ShimKind::FnAddrAsPtr(..)
+            | ShimKind::FnStaticInstance(..)
+            | ShimKind::FnStaticAsPtr(..)
+            | ShimKind::FnPtrFromPtr(..),
+        ) => return Ok(()),
     }
 
     if inliner.tcx().is_constructor(callee_def_id) {
@@ -868,7 +871,7 @@ fn inline_call<'tcx, I: Inliner<'tcx>>(
     mut callee_body: Body<'tcx>,
 ) {
     let tcx = inliner.tcx();
-    let terminator = caller_body.basic_blocks.as_mut()[callsite.block].terminator.as_mut().unwrap();
+    let terminator = &mut caller_body.basic_blocks.as_mut()[callsite.block].terminator;
     let TerminatorKind::Call { ref func, ref mut args, destination, unwind, target, .. } =
         terminator.kind
     else {
@@ -888,6 +891,15 @@ fn inline_call<'tcx, I: Inliner<'tcx>>(
     } else {
         None
     };
+
+    if !destination.is_indirect() {
+        // With -Zmir-move-elimination we need to ensure the destination place
+        // is allocated by the time the callee returns, *even if it unwinds*.
+        caller_body[callsite.block].statements.push(Statement::new(
+            callsite.source_info,
+            StatementKind::StorageAlloc(destination.local),
+        ));
+    }
 
     // If the call is something like `a[*i] = f(i)`, where
     // `i : &mut usize`, then just duplicating the `a[*i]`
@@ -1005,10 +1017,10 @@ fn inline_call<'tcx, I: Inliner<'tcx>>(
     }
     caller_body.basic_blocks_mut().append(callee_body.basic_blocks_mut());
 
-    caller_body[callsite.block].terminator = Some(Terminator {
+    caller_body[callsite.block].terminator = Terminator {
         source_info: callsite.source_info,
         kind: TerminatorKind::goto(integrator.map_block(START_BLOCK)),
-    });
+    };
 
     // Copy required constants from the callee_body into the caller_body. Although we are only
     // pushing constants that still need evaluation to `required_consts`, here they may have been evaluated
@@ -1359,13 +1371,14 @@ fn try_instance_mir<'tcx>(
     tcx: TyCtxt<'tcx>,
     instance: InstanceKind<'tcx>,
 ) -> Result<&'tcx Body<'tcx>, &'static str> {
-    if let ty::InstanceKind::Shim(ty::ShimKind::DropGlue(_, Some(ty)))
-    | ty::InstanceKind::Shim(ty::ShimKind::AsyncDropGlueCtor(_, ty)) = instance
+    if let ty::InstanceKind::Shim(
+        ty::ShimKind::DropGlue(_, Some(ty)) | ty::ShimKind::AsyncDropGlueCtor(_, ty),
+    ) = instance
         && let ty::Adt(def, args) = ty.kind()
     {
         let fields = def.all_fields();
         for field in fields {
-            let field_ty = field.ty(tcx, *args);
+            let field_ty = field.ty(tcx, args);
             if field_ty.has_param() && field_ty.has_aliases() {
                 return Err("cannot build drop shim for polymorphic type");
             }
@@ -1375,12 +1388,11 @@ fn try_instance_mir<'tcx>(
 }
 
 fn body_is_forwarder(body: &Body<'_>) -> bool {
-    let TerminatorKind::Call { target, .. } = body.basic_blocks[START_BLOCK].terminator().kind
-    else {
+    let TerminatorKind::Call { target, .. } = body.basic_blocks[START_BLOCK].terminator.kind else {
         return false;
     };
     if let Some(target) = target {
-        let TerminatorKind::Return = body.basic_blocks[target].terminator().kind else {
+        let TerminatorKind::Return = body.basic_blocks[target].terminator.kind else {
             return false;
         };
     }
@@ -1399,7 +1411,7 @@ fn body_is_forwarder(body: &Body<'_>) -> bool {
     body.basic_blocks.iter_enumerated().all(|(bb, bb_data)| {
         bb == START_BLOCK
             || matches!(
-                bb_data.terminator().kind,
+                bb_data.terminator.kind,
                 TerminatorKind::Return
                     | TerminatorKind::Drop { .. }
                     | TerminatorKind::UnwindResume

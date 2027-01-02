@@ -376,6 +376,20 @@ impl<'tcx, B: Bridge> CompilerCtxt<'tcx, B> {
         def.repr()
     }
 
+    /// Returns if the ADT is a PhantomData
+    pub fn adt_is_phantom_data(&self, def: AdtDef<'tcx>) -> bool {
+        def.is_phantom_data()
+    }
+
+    /// Returns if the ADT is ManuallyDrop
+    pub fn adt_is_manually_drop(&self, def: AdtDef<'tcx>) -> bool {
+        def.is_manually_drop()
+    }
+
+    /// Returns if the ADT is an UnsafeCell
+    pub fn adt_is_unsafe_cell(&self, def: AdtDef<'tcx>) -> bool {
+        def.is_unsafe_cell()
+    }
     /// Retrieve the function signature for the given generic arguments.
     pub fn fn_sig(&self, def_id: DefId, args_ref: GenericArgs<'tcx>) -> Binder<'tcx, FnSig<'tcx>> {
         let sig = self.tcx.fn_sig(def_id).instantiate(self.tcx, args_ref).skip_norm_wip();
@@ -579,7 +593,7 @@ impl<'tcx, B: Bridge> CompilerCtxt<'tcx, B> {
     }
 
     /// Obtain the kind of a type.
-    pub fn ty_kind(&self, ty: Ty<'tcx>) -> &'tcx TyKind<'tcx> {
+    pub fn ty_kind(&self, ty: Ty<'tcx>) -> TyKind<'tcx> {
         ty.kind()
     }
 
@@ -784,7 +798,7 @@ impl<'tcx, B: Bridge> CompilerCtxt<'tcx, B> {
 
     /// Get all vtable entries of a trait.
     pub fn vtable_entries(&self, trait_ref: TraitRef<'tcx>) -> Vec<VtblEntry<'tcx>> {
-        self.tcx.vtable_entries(trait_ref).to_vec()
+        self.tcx.vtable_entries(trait_ref).unwrap_or_else(|guar| guar.raise_fatal()).to_vec()
     }
 
     /// Returns the vtable entry at the given index.

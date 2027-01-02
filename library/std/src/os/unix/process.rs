@@ -513,7 +513,7 @@ impl ExitStatusExt for process::ExitStatusError {
     }
 }
 
-#[unstable(feature = "unix_send_signal", issue = "141975")]
+#[stable(feature = "unix_kill_process_group", since = "CURRENT_RUSTC_VERSION")]
 pub impl(self) trait ChildExt {
     /// Sends a signal to a child process.
     ///
@@ -541,14 +541,18 @@ pub impl(self) trait ChildExt {
     ///     Ok(())
     /// }
     /// ```
+    #[unstable(feature = "unix_send_signal", issue = "141975")]
     fn send_signal(&self, signal: i32) -> io::Result<()>;
 
     /// Sends a signal to a child process's process group.
     ///
+    /// The child process must have been created as a process group leader.
+    ///
     /// # Errors
     ///
     /// This function will return an error if the signal is invalid or if the
-    /// child process does not have a process group. The integer values
+    /// child process was not created as a process group leader. An error may be
+    /// returned if the child process has been awaited. The integer values
     /// associated with signals are implementation-specific, so it's encouraged
     /// to use a crate that provides posix bindings.
     ///
@@ -579,18 +583,23 @@ pub impl(self) trait ChildExt {
     /// Forces the child process's process group to exit.
     ///
     /// This is analogous to [`Child::kill`] but applies to every process in
-    /// the child process's process group.
+    /// the child process's process group. The child process must have been
+    /// created as a process group leader,
     ///
     /// Use [`CommandExt::process_group`] to assign a child process to an
     /// existing process group, or to make it the leader of a new process group.
     /// By default spawned processes are in the parent's process group.
     ///
+    /// # Errors
+    ///
+    /// This function will return an error if the child process was not created
+    /// as a process group leader. An error may be returned if the child
+    /// process has been awaited.
+    ///
     /// # Examples
     ///
     #[cfg_attr(target_family = "unix", doc = "```no_run")]
     #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
-    /// #![feature(unix_kill_process_group)]
-    ///
     /// use std::{os::unix::process::{ChildExt, CommandExt}, process::{Command, Stdio}};
     ///
     /// fn main() -> std::io::Result<()> {
@@ -604,11 +613,11 @@ pub impl(self) trait ChildExt {
     /// ```
     ///
     /// [`Child::kill`]: process::Child::kill
-    #[unstable(feature = "unix_kill_process_group", issue = "156537")]
-    fn kill_process_group(&mut self) -> io::Result<()>;
+    #[stable(feature = "unix_kill_process_group", since = "CURRENT_RUSTC_VERSION")]
+    fn kill_process_group(&self) -> io::Result<()>;
 }
 
-#[unstable(feature = "unix_send_signal", issue = "141975")]
+#[stable(feature = "unix_kill_process_group", since = "CURRENT_RUSTC_VERSION")]
 impl ChildExt for process::Child {
     #[rustdoc_skip_body]
     fn send_signal(&self, signal: i32) -> io::Result<()> {
@@ -622,12 +631,12 @@ impl ChildExt for process::Child {
 
     #[cfg(not(target_os = "espidf"))]
     #[rustdoc_skip_body]
-    fn kill_process_group(&mut self) -> io::Result<()> {
+    fn kill_process_group(&self) -> io::Result<()> {
         self.handle.send_process_group_signal(libc::SIGKILL)
     }
 
     #[cfg(target_os = "espidf")]
-    fn kill_process_group(&mut self) -> io::Result<()> {
+    fn kill_process_group(&self) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "process groups are not supported on espidf",
@@ -818,6 +827,7 @@ impl From<OwnedFd> for process::ChildStderr {
 ///
 #[cfg_attr(target_family = "unix", doc = "```")]
 #[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
+/// # if cfg!(skip_unsupported_miri_tests) { return; }
 /// use std::os::unix::process;
 /// let parent = process::parent_id();
 /// println!("The parent process has ID {}", parent);
@@ -825,5 +835,115 @@ impl From<OwnedFd> for process::ChildStderr {
 #[must_use]
 #[stable(feature = "unix_ppid", since = "1.27.0")]
 pub fn parent_id() -> u32 {
-    crate::sys::process::getppid()
+    sys::process::getppid()
+}
+
+/// Returns the real user ID of the current process.
+///
+/// # Example
+///
+#[cfg_attr(target_family = "unix", doc = "```")]
+#[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
+/// #![feature(unix_process_user_group_ids)]
+/// use std::os::unix::process;
+///
+/// fn main() {
+///     let uid = process::uid();
+///     println!("The current process has UID {}", uid);
+/// }
+/// ```
+#[must_use]
+#[unstable(feature = "unix_process_user_group_ids", issue = "166252")]
+pub fn uid() -> u32 {
+    sys::process::getuid()
+}
+
+/// Returns the effective user ID of the current process.
+///
+/// # Example
+///
+#[cfg_attr(target_family = "unix", doc = "```")]
+#[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
+/// #![feature(unix_process_user_group_ids)]
+/// use std::os::unix::process;
+///
+/// fn main() {
+///     let euid = process::effective_uid();
+///     println!("The current process has effective UID {}", euid);
+/// }
+/// ```
+#[must_use]
+#[unstable(feature = "unix_process_user_group_ids", issue = "166252")]
+pub fn effective_uid() -> u32 {
+    sys::process::geteuid()
+}
+
+/// Returns the real group ID of the current process.
+///
+/// # Example
+///
+#[cfg_attr(target_family = "unix", doc = "```")]
+#[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
+/// #![feature(unix_process_user_group_ids)]
+/// use std::os::unix::process;
+///
+/// fn main() {
+/// #     if cfg!(skip_unsupported_miri_tests) { return; }
+///     let gid = process::gid();
+///     println!("The current process has GID {}", gid);
+/// }
+/// ```
+#[must_use]
+#[unstable(feature = "unix_process_user_group_ids", issue = "166252")]
+pub fn gid() -> u32 {
+    sys::process::getgid()
+}
+
+/// Returns the effective group ID of the current process.
+///
+/// # Example
+///
+#[cfg_attr(target_family = "unix", doc = "```")]
+#[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
+/// #![feature(unix_process_user_group_ids)]
+/// use std::os::unix::process;
+///
+/// fn main() {
+/// #     if cfg!(skip_unsupported_miri_tests) { return; }
+///     let egid = process::effective_gid();
+///     println!("The current process has effective GID {}", egid);
+/// }
+/// ```
+#[must_use]
+#[unstable(feature = "unix_process_user_group_ids", issue = "166252")]
+pub fn effective_gid() -> u32 {
+    sys::process::getegid()
+}
+
+/// Returns the supplementary group IDs of the current process.
+///
+/// Unix users and processes are members of a primary group, and an arbitrary number of additional groups referred to as "supplementary groups".
+/// This function returns the IDs of those supplementary groups that the current process is a member of.
+///
+/// The list may be empty. Whether it includes the [effective group ID](effective_gid)
+/// depends on the platform.
+///
+/// # Errors
+///
+/// This function returns an error if the operating system fails to provide the group IDs.
+///
+/// # Example
+///
+#[cfg_attr(target_family = "unix", doc = "```")]
+#[cfg_attr(not(target_family = "unix"), doc = "```ignore (needs unix)")]
+/// #![feature(unix_supplementary_groups)]
+/// use std::os::unix::process;
+///
+/// # if cfg!(skip_unsupported_miri_tests) { return; }
+/// let groups = process::supplementary_groups().expect("failed to query supplementary groups");
+/// println!("The current process has supplementary group IDs {groups:?}");
+/// ```
+#[unstable(feature = "unix_supplementary_groups", issue = "166559")]
+pub fn supplementary_groups() -> io::Result<Vec<u32>> {
+    sys::process::getgroups()
 }

@@ -55,7 +55,7 @@ impl MultiItemModifier for BuiltinDerive {
                         ecx,
                         span,
                         &item,
-                        &mut |a| items.push(Annotatable::Stmt(Box::new(ecx.stmt_item(span, a)))),
+                        &mut |a| items.push(Annotatable::Stmt(ecx.stmt_item(span, a))),
                         is_derive_const,
                     );
                 } else {
@@ -86,7 +86,7 @@ fn call_unreachable(cx: &ExtCtxt<'_>, span: Span) -> Box<ast::Expr> {
     cx.expr_block(Box::new(ast::Block {
         stmts: thin_vec![cx.stmt_expr(call)],
         id: ast::DUMMY_NODE_ID,
-        rules: ast::BlockCheckMode::Unsafe(ast::CompilerGenerated),
+        rules: ast::BlockCheckMode::UnsafeCompilerGenerated,
         span,
     }))
 }

@@ -5,7 +5,7 @@ use hir::{ExprKind, Param};
 use rustc_abi::FieldIdx;
 use rustc_attr_ir::lang_items::LangItem;
 use rustc_errors::{Applicability, Diag};
-use rustc_hir::def_id::DefId;
+use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_hir::intravisit::Visitor;
 use rustc_hir::{self as hir, BindingMode, ByRef, Expr, Node};
 use rustc_middle::hir::place::PlaceBase;
@@ -200,9 +200,13 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                         | ProjectionElem::OpaqueCast { .. }
                         | ProjectionElem::Subslice { .. }
                         | ProjectionElem::Downcast(..)
-                        | ProjectionElem::UnwrapUnsafeBinder(_),
+                        | ProjectionElem::UnwrapUnsafeBinder(_)
+                        | ProjectionElem::Wrap(_),
                     ],
             } => bug!("Unexpected immutable place."),
+
+            // FIXME(scrabsha):
+            PlaceRef { local: _, projection: [.., ProjectionElem::View(_)] } => unimplemented!(),
         }
 
         debug!("report_mutability_error: item_msg={:?}, reason={:?}", item_msg, reason);
@@ -343,7 +347,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                             ..
                         })) => {
                             if suggest {
-                                err.span_note(sp, "the binding is already a mutable borrow");
+                                err.span_label(sp, "the binding is already a mutable borrow");
                                 err.span_suggestion_verbose(
                                     pat_span.shrink_to_lo(),
                                     "consider making the binding mutable if you need to reborrow \
@@ -354,87 +358,74 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                             }
                         }
                         _ => {
-                            err.span_note(
+                            err.span_label(
                                 decl.source_info.span,
                                 "the binding is already a mutable borrow",
                             );
                         }
                     }
-                    if let Ok(snippet) =
-                        self.infcx.tcx.sess.source_map().span_to_snippet(source_info.span)
-                    {
-                        if snippet.starts_with("&mut ") {
-                            // In calls, `&mut &mut T` may be deref-coerced to `&mut T`, and
-                            // removing the extra `&mut` is the most direct suggestion. But for
-                            // pattern-matching expressions (`match`, `if let`, `while let`), that
-                            // can easily turn into a move, so prefer suggesting an explicit
-                            // reborrow via `&mut *x` instead.
-                            let mut in_pat_scrutinee = false;
-                            let mut is_deref_coerced = false;
-                            if let Some(expr) = self.find_expr(source_info.span) {
-                                let tcx = self.infcx.tcx;
-                                let span = expr.span.source_callsite();
-                                for (_, node) in tcx.hir_parent_iter(expr.hir_id) {
-                                    if let Node::Expr(parent_expr) = node {
-                                        match parent_expr.kind {
-                                            ExprKind::Match(scrutinee, ..)
-                                                if scrutinee
-                                                    .span
-                                                    .source_callsite()
-                                                    .contains(span) =>
-                                            {
-                                                in_pat_scrutinee = true;
-                                                break;
-                                            }
-                                            ExprKind::Let(let_expr)
-                                                if let_expr
-                                                    .init
-                                                    .span
-                                                    .source_callsite()
-                                                    .contains(span) =>
-                                            {
-                                                in_pat_scrutinee = true;
-                                                break;
-                                            }
-                                            _ => {}
-                                        }
+                    // In calls, `&mut &mut T` may be deref-coerced to `&mut T`, and
+                    // removing the extra `&mut` is the most direct suggestion. But for
+                    // pattern-matching expressions (`match`, `if let`, `while let`), that
+                    // can easily turn into a move, so prefer suggesting an explicit
+                    // reborrow via `&mut *x` instead.
+                    if let Some(expr) = self.find_expr(source_info.span) {
+                        let tcx = self.infcx.tcx;
+                        let mut in_pat_scrutinee = false;
+                        let span = expr.span.source_callsite();
+                        for (_, node) in tcx.hir_parent_iter(expr.hir_id) {
+                            if let Node::Expr(parent_expr) = node {
+                                match parent_expr.kind {
+                                    ExprKind::Match(scrutinee, ..)
+                                        if scrutinee.span.source_callsite().contains(span) =>
+                                    {
+                                        in_pat_scrutinee = true;
+                                        break;
                                     }
+                                    ExprKind::Let(let_expr)
+                                        if let_expr.init.span.source_callsite().contains(span) =>
+                                    {
+                                        in_pat_scrutinee = true;
+                                        break;
+                                    }
+                                    _ => {}
                                 }
-
-                                let typeck = tcx.typeck(expr.hir_id.owner.def_id);
-                                is_deref_coerced =
-                                    typeck.expr_adjustments(expr).iter().any(|adj| {
-                                        matches!(adj.kind, ty::adjustment::Adjust::Deref(_))
-                                    });
                             }
+                        }
 
-                            if in_pat_scrutinee {
-                                // Best-effort structured suggestion: insert `*` after `&mut `.
+                        let typeck = tcx.typeck(self.mir_def_id());
+                        let is_deref_coerced = typeck
+                            .expr_adjustments(expr)
+                            .iter()
+                            .any(|adj| matches!(adj.kind, ty::adjustment::Adjust::Deref(_)));
+
+                        if let hir::ExprKind::AddrOf(_kind, _mutbl, inner_expr) = expr.kind
+                            && expr.span.ctxt() == inner_expr.span.ctxt()
+                        {
+                            if !in_pat_scrutinee && is_deref_coerced {
+                                let mut suggestion =
+                                    vec![(expr.span.until(inner_expr.span), String::new())];
+                                if expr.span.hi() != inner_expr.span.hi() {
+                                    // This is necessary if the expression has parentheses
+                                    suggestion.push((
+                                        inner_expr.span.shrink_to_hi().with_hi(expr.span.hi()),
+                                        String::new(),
+                                    ));
+                                }
+                                err.multipart_suggestion(
+                                    "if there is only one mutable reborrow, remove the `&mut`",
+                                    suggestion,
+                                    Applicability::MaybeIncorrect,
+                                );
+                            } else {
                                 err.span_suggestion_verbose(
-                                    source_info
-                                        .span
-                                        .with_lo(source_info.span.lo() + BytePos(5))
-                                        .shrink_to_lo(),
-                                    "to reborrow the mutable reference, add `*`",
+                                    inner_expr.span.shrink_to_lo(),
+                                    "reborrow the mutable reference",
                                     "*",
                                     Applicability::MaybeIncorrect,
                                 );
-                            } else if is_deref_coerced {
-                                // We don't have access to the HIR to get accurate spans, but we
-                                // can give a best effort structured suggestion.
-                                err.span_suggestion_verbose(
-                                    source_info.span.with_hi(source_info.span.lo() + BytePos(5)),
-                                    "if there is only one mutable reborrow, remove the `&mut`",
-                                    "",
-                                    Applicability::MaybeIncorrect,
-                                );
                             }
-                        } else {
-                            // This can occur with things like `(&mut self).foo()`.
-                            err.span_help(source_info.span, "try removing `&mut` here");
                         }
-                    } else {
-                        err.span_help(source_info.span, "try removing `&mut` here");
                     }
                 } else if decl.mutability.is_not() {
                     if matches!(
@@ -474,7 +465,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                 if suggest {
                     self.construct_mut_suggestion_for_local_binding_patterns(&mut err, local);
                     let tcx = self.infcx.tcx;
-                    if let ty::Closure(id, _) = *the_place_err.ty(self.body, tcx).ty.kind() {
+                    if let ty::Closure(id, _) = the_place_err.ty(self.body, tcx).ty.kind() {
                         self.show_mutating_upvar(tcx, id.expect_local(), the_place_err, &mut err);
                     }
                 }
@@ -528,7 +519,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
 
                 let tcx = self.infcx.tcx;
                 if let ty::Ref(_, ty, Mutability::Mut) = the_place_err.ty(self.body, tcx).ty.kind()
-                    && let ty::Closure(id, _) = *ty.kind()
+                    && let ty::Closure(id, _) = ty.kind()
                 {
                     self.show_mutating_upvar(tcx, id.expect_local(), the_place_err, &mut err);
                 }
@@ -679,6 +670,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                 ty: Ty<'tcx>,
                 suggested: bool,
                 infcx: &'a rustc_infer::infer::InferCtxt<'tcx>,
+                body_def_id: LocalDefId,
             }
 
             impl<'tcx> Visitor<'tcx> for SuggestIndexOperatorAlternativeVisitor<'_, '_, 'tcx> {
@@ -708,7 +700,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                     fn count_ty_refs<'tcx>(mut ty: Ty<'tcx>) -> usize {
                         let mut count = 0;
                         while let ty::Ref(_, inner_ty, _) = ty.kind() {
-                            ty = *inner_ty;
+                            ty = inner_ty;
                             count += 1;
                         }
                         count
@@ -742,8 +734,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                         && (expr.span == self.assign_span || place.span == self.assign_span)
                     {
                         // val[index] = rv;
-                        let index_ty =
-                            self.infcx.tcx.typeck(val.hir_id.owner.def_id).expr_ty(index);
+                        let index_ty = self.infcx.tcx.typeck(self.body_def_id).expr_ty(index);
 
                         let (borrowed_prefix, borrowed_index);
 
@@ -887,6 +878,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                 ty,
                 suggested: false,
                 infcx: self.infcx,
+                body_def_id: local_def_id,
             };
             v.visit_body(body);
             if !v.suggested {
@@ -1112,7 +1104,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                     // We have `for _ in iter.read_only_iter()`, try to
                     // suggest `for _ in iter.mutable_iter()` instead.
                     let opt_suggestions = tcx
-                        .typeck(path_segment.hir_id.owner.def_id)
+                        .typeck(self.mir_def_id())
                         .type_dependent_def_id(expr.hir_id)
                         .and_then(|def_id| tcx.impl_of_assoc(def_id))
                         .map(|def_id| tcx.associated_items(def_id))
@@ -1261,7 +1253,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                     {
                         let arg_pos = args.iter().position(|arg| arg.hir_id == closure_id)?;
                         Some((
-                            *def_id,
+                            def_id,
                             expr.span,
                             arg_pos,
                             arg_pos,
@@ -1370,7 +1362,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                     let res = self
                         .infcx
                         .tcx
-                        .typeck(path_segment.hir_id.owner.def_id)
+                        .typeck(self.mir_def_id())
                         .type_dependent_def_id(cur_expr.hir_id)
                         .and_then(|def_id| self.infcx.tcx.impl_of_assoc(def_id))
                         .map(|def_id| self.infcx.tcx.associated_items(def_id))
@@ -1654,11 +1646,11 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                     if let hir::ExprKind::MethodCall(segment, _rcvr, [], span) = expr.kind
                         && segment.ident.name == sym::clone
                     {
-                        err.span_help(
+                        err.span_label(
                             span,
                             format!(
-                                "`{}` doesn't implement `Clone`, so this call clones \
-                                             the reference `{ty}`",
+                                "`{}` doesn't implement `Clone`, so this call clones the reference \
+                                 `{ty}`",
                                 ty.peel_refs(),
                             ),
                         );
@@ -1688,9 +1680,8 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                         err.span_help(
                             span,
                             format!(
-                                "`{}` doesn't implement `Clone` because its \
-                                             implementations trait bounds could not be met, so \
-                                             this call clones the reference `{ty}`",
+                                "`{}` doesn't implement `Clone` because its implementations trait \
+                                 bounds could not be met, so this call clones the reference `{ty}`",
                                 ty.peel_refs(),
                             ),
                         );
@@ -1721,14 +1712,14 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                 }
             }
         }
-        let (changing, span, sugg) = match local.ty {
-            Some(ty) => ("changing", ty.span, sugg_str),
-            None => ("specifying", local.pat.span.shrink_to_hi(), format!(": {sugg_str}")),
+        let Some(ty) = local.ty else {
+            err.span_context(local.pat.span);
+            return;
         };
         err.span_suggestion_verbose(
-            span,
-            format!("consider {changing} this binding's type"),
-            sugg,
+            ty.span,
+            format!("consider changing this binding's type"),
+            sugg_str,
             Applicability::HasPlaceholders,
         );
     }
@@ -1767,16 +1758,16 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
             return false;
         };
         match closure_parent.kind {
-            ExprKind::MethodCall(method, _, _, _) => self
+            ExprKind::MethodCall(_, _, _, _) => self
                 .infcx
                 .tcx
-                .typeck(method.hir_id.owner.def_id)
+                .typeck(self.mir_def_id())
                 .type_dependent_def_id(closure_parent.hir_id)
                 .is_some_and(|def_id| !def_id.is_local()),
             ExprKind::Call(func, _) => self
                 .infcx
                 .tcx
-                .typeck(func.hir_id.owner.def_id)
+                .typeck(self.mir_def_id())
                 .node_type_opt(func.hir_id)
                 .and_then(|ty| match ty.kind() {
                     ty::FnDef(def_id, _) => Some(def_id),
@@ -1933,7 +1924,7 @@ fn suggest_ampmut<'tcx>(
             if let Either::Right(call) = body.stmt_at(*assign)
                 && let TerminatorKind::Call { func: Operand::Constant(const_operand), args, .. } =
                     &call.kind
-                && let ty::FnDef(method_def_id, method_args) = *const_operand.ty().kind()
+                && let ty::FnDef(method_def_id, method_args) = const_operand.ty().kind()
                 && let Some(trait_) = tcx.trait_of_assoc(method_def_id)
                 && tcx.is_lang_item(trait_, LangItem::Index)
             {

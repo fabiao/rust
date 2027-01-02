@@ -1,5 +1,6 @@
 //@ run-pass
 #![feature(
+    complex_numbers,
     const_c_variadic,
     c_variadic_va_arg_safe,
     c_variadic_int128,
@@ -7,6 +8,7 @@
     const_raw_ptr_comparison,
     f128
 )]
+#![cfg_attr(target_arch = "sparc", feature(c_variadic_experimental_arch))]
 #![allow(unused_features)] // c_variadic_int128 is only used on 64-bit targets.
 
 use std::ffi::*;
@@ -45,6 +47,26 @@ macro_rules! roundtrip {
     };
 }
 
+#[allow(unused_macros)]
+macro_rules! roundtrip_complex {
+    ($ty:ty, $a:expr, $b:expr) => {
+        let a: $ty = $a;
+        let b: $ty = $b;
+
+        const {
+            let a: $ty = $a;
+            let b: $ty = $b;
+            let (x, y) = variadic::<$ty>(a, 0xAAAA_AAAAu32, b);
+            assert!(a.re == x.re);
+            assert!(a.im == x.im);
+            assert!(b.re == y.re);
+            assert!(b.im == y.im);
+        }
+
+        assert_eq!(variadic::<$ty>(a, 0xAAAA_AAAAu32, b), (a, b))
+    };
+}
+
 macro_rules! roundtrip_ptr {
     ($ty:ty, $a:expr, $b:expr) => {
         const {
@@ -79,6 +101,34 @@ fn main() {
 
         roundtrip!(f64, 3.14, 6.28);
         roundtrip!(c_double, 3.14, 6.28);
+
+        #[cfg(all(
+            not(target_env = "msvc"),
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "s390x",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "aarch64",
+                target_arch = "sparc",
+                target_arch = "sparc64",
+            )
+        ))]
+        {
+            use std::num::Complex;
+
+            roundtrip_complex!(
+                Complex<f32>,
+                Complex::new(3.14, 6.28),
+                Complex::new(f32::INFINITY, 1.0)
+            );
+            roundtrip_complex!(
+                Complex<f64>,
+                Complex::new(3.14, 6.28),
+                Complex::new(f64::INFINITY, 1.0)
+            );
+        }
 
         static mut A: u32 = 1u32;
         static mut B: u32 = 2u32;
@@ -145,6 +195,24 @@ fn main() {
                 ),
             ) => {
                 roundtrip!(f128, -1.0, f128::MAX);
+
+                #[cfg(any(
+                    target_arch = "x86_64",
+                    target_arch = "s390x",
+                    target_arch = "powerpc64",
+                    target_arch = "aarch64",
+                    target_arch = "sparc",
+                    target_arch = "sparc64",
+                ))]
+                {
+                    use std::num::Complex;
+
+                    roundtrip_complex!(
+                        Complex<f128>,
+                        Complex::new(3.14, 6.28),
+                        Complex::new(f128::INFINITY, 1.0)
+                    );
+                }
             }
             _ => { /* unsupported */ }
         }

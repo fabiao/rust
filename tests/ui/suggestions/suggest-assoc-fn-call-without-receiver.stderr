@@ -1,9 +1,7 @@
 error[E0599]: no method named `hello` found for struct `A` in the current scope
   --> $DIR/suggest-assoc-fn-call-without-receiver.rs:20:8
    |
-LL | struct A {}
-   | -------- method `hello` not found for this struct
-...
+LL |     let _a = A {};
 LL |     _a.hello(1);
    |        ^^^^^ this is an associated function, not a method
    |
@@ -11,8 +9,14 @@ LL |     _a.hello(1);
 note: the candidate is defined in an impl for the type `A`
   --> $DIR/suggest-assoc-fn-call-without-receiver.rs:6:5
    |
+LL | impl A {
 LL |     fn hello(_a: i32) {}
    |     ^^^^^^^^^^^^^^^^^
+note: method `hello` not found for this struct
+  --> $DIR/suggest-assoc-fn-call-without-receiver.rs:3:1
+   |
+LL | struct A {}
+   | ^^^^^^^^
 help: use associated function syntax instead
    |
 LL -     _a.hello(1);
@@ -22,8 +26,7 @@ LL +     A::hello(1);
 error[E0599]: no method named `test` found for struct `A` in the current scope
   --> $DIR/suggest-assoc-fn-call-without-receiver.rs:22:8
    |
-LL | struct A {}
-   | -------- method `test` not found for this struct
+LL |     let _a = A {};
 ...
 LL |     _a.test(1);
    |        ^^^^ this is an associated function, not a method
@@ -32,8 +35,15 @@ LL |     _a.test(1);
 note: the candidate is defined in an impl for the type `A`
   --> $DIR/suggest-assoc-fn-call-without-receiver.rs:7:5
    |
+LL | impl A {
+LL |     fn hello(_a: i32) {}
 LL |     fn test(_a: Self, _b: i32) {}
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: method `test` not found for this struct
+  --> $DIR/suggest-assoc-fn-call-without-receiver.rs:3:1
+   |
+LL | struct A {}
+   | ^^^^^^^^
 help: use associated function syntax instead
    |
 LL -     _a.test(1);
@@ -43,9 +53,7 @@ LL +     A::test(_a, 1);
 error[E0599]: no method named `hello` found for struct `B<&str>` in the current scope
   --> $DIR/suggest-assoc-fn-call-without-receiver.rs:26:8
    |
-LL | struct B<T> {
-   | ----------- method `hello` not found for this struct
-...
+LL |     let _b = B {_b: ""};
 LL |     _b.hello(1);
    |        ^^^^^ this is an associated function, not a method
    |
@@ -53,8 +61,14 @@ LL |     _b.hello(1);
 note: the candidate is defined in an impl for the type `B<T>`
   --> $DIR/suggest-assoc-fn-call-without-receiver.rs:14:5
    |
+LL | impl<T> B<T> {
 LL |     fn hello(_a: i32) {}
    |     ^^^^^^^^^^^^^^^^^
+note: method `hello` not found for this struct
+  --> $DIR/suggest-assoc-fn-call-without-receiver.rs:10:1
+   |
+LL | struct B<T> {
+   | ^^^^^^^^^^^
 help: use associated function syntax instead
    |
 LL -     _b.hello(1);
@@ -64,8 +78,7 @@ LL +     B::<&str>::hello(1);
 error[E0599]: no method named `test` found for struct `B<&str>` in the current scope
   --> $DIR/suggest-assoc-fn-call-without-receiver.rs:28:8
    |
-LL | struct B<T> {
-   | ----------- method `test` not found for this struct
+LL |     let _b = B {_b: ""};
 ...
 LL |     _b.test(1);
    |        ^^^^ this is an associated function, not a method
@@ -74,8 +87,15 @@ LL |     _b.test(1);
 note: the candidate is defined in an impl for the type `B<T>`
   --> $DIR/suggest-assoc-fn-call-without-receiver.rs:15:5
    |
+LL | impl<T> B<T> {
+LL |     fn hello(_a: i32) {}
 LL |     fn test(_a: Self, _b: i32) {}
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: method `test` not found for this struct
+  --> $DIR/suggest-assoc-fn-call-without-receiver.rs:10:1
+   |
+LL | struct B<T> {
+   | ^^^^^^^^^^^
 help: use associated function syntax instead
    |
 LL -     _b.test(1);

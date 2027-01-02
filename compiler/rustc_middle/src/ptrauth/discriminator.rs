@@ -76,7 +76,7 @@
 //! function types only. It does NOT attempt to model full type system rules.
 
 use rustc_abi::ExternAbi;
-use rustc_middle::ty::{self, Instance, Ty, TyCtxt, Unnormalized};
+use rustc_middle::ty::{self, Instance, Ty, TyCtxt};
 use rustc_session::PointerAuthSchema;
 use rustc_span::sym;
 
@@ -111,11 +111,11 @@ impl<'tcx> FnPtrDiscriminatorSource<'tcx> for Ty<'tcx> {
         match ty.kind() {
             ty::FnPtr(sig, header) => {
                 let sig = sig.skip_binder();
-                Some(FnPtrTypeDiscriminatorInput::from_sig_tys(sig, header))
+                Some(FnPtrTypeDiscriminatorInput::from_sig_tys(sig, &header))
             }
 
             ty::FnDef(def_id, args) => {
-                let sig = tcx.fn_sig(*def_id).instantiate(tcx, args.skip_binder()).skip_binder();
+                let sig = tcx.fn_sig(def_id).instantiate(tcx, args.skip_binder()).skip_binder();
 
                 Some(FnPtrTypeDiscriminatorInput::from_sig(sig))
             }
@@ -134,7 +134,7 @@ impl<'tcx> FnPtrDiscriminatorSource<'tcx> for Instance<'tcx> {
         let sig = tcx
             .instantiate_and_normalize_erasing_regions(
                 self.args,
-                ty::TypingEnv::fully_monomorphized(),
+                ty::TypingEnv::fully_monomorphized_no_rigid_aliases(),
                 tcx.fn_sig(self.def_id()),
             )
             .skip_binder();
@@ -236,8 +236,10 @@ impl<'tcx> FnPtrTypeDiscriminatorInput<'tcx> {
 ///
 /// Only `Option<fn*>` is supported for nullability modeling, matching C ABI
 /// null pointer conventions.
-fn extract_fn_ptr_type<'tcx>(tcx: TyCtxt<'tcx>, mut ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
-    ty = tcx.normalize_erasing_regions(ty::TypingEnv::fully_monomorphized(), Unnormalized::new(ty));
+fn extract_fn_ptr_type<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    let ty::PseudoCanonicalInput { typing_env, value: ty } =
+        ty::TypingEnv::fully_monomorphized_invalidating_rigid_aliases(tcx, ty);
+    let mut ty = tcx.normalize_erasing_regions(typing_env, ty);
 
     loop {
         match ty.kind() {
@@ -289,7 +291,7 @@ fn compute_fn_ptr_type_discriminator<'tcx>(
 #[derive(Debug)]
 enum ClangDiscTy<'tcx> {
     Int,
-    Float(&'tcx ty::FloatTy),
+    Float(ty::FloatTy),
     Bool,
     Char,
 
@@ -384,19 +386,17 @@ fn to_clang_disc_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> ClangDiscTy<'tcx> 
         }
 
         // arrays ignore size
-        ty::Array(elem, _) => ClangDiscTy::Array { elem: *elem },
+        ty::Array(elem, _) => ClangDiscTy::Array { elem },
 
         // enums to integer collapse
         ty::Adt(def, _) if def.is_enum() => ClangDiscTy::EnumLikeInt,
         // simd vectors
-        ty::Adt(def, args) if def.repr().simd() => {
+        ty::Adt(def, _) if def.repr().simd() => {
             // Clang encodes SIMD vectors by their total size
-            let input = ty::PseudoCanonicalInput {
-                typing_env: ty::TypingEnv::fully_monomorphized(),
-                value: ty,
-            };
+            let ty::PseudoCanonicalInput { typing_env, value: ty } =
+                ty::TypingEnv::fully_monomorphized_invalidating_rigid_aliases(tcx, ty);
 
-            let Ok(layout) = tcx.layout_of(input) else {
+            let Ok(layout) = tcx.layout_of(typing_env.as_query_input(ty.skip_norm_wip())) else {
                 tcx.dcx().delayed_bug("could not compute SIMD layout");
                 return ClangDiscTy::Opaque;
             };

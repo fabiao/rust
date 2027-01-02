@@ -1,18 +1,17 @@
 use std::{cmp, fmt};
 
-use rustc_abi as abi;
 use rustc_abi::{
-    AddressSpace, Align, ExternAbi, FieldIdx, FieldsShape, HasDataLayout, LayoutData, PointeeInfo,
-    PointerKind, Primitive, ReprFlags, ReprOptions, Scalar, Size, TagEncoding, TargetDataLayout,
-    TyAbiInterface, VariantIdx, Variants,
+    self as abi, AddressSpace, Align, ExternAbi, FieldIdx, FieldsShape, HasDataLayout, LayoutData,
+    PointeeInfo, PointerKind, Primitive, ReprFlags, ReprOptions, Scalar, Signedness, Size,
+    TagEncoding, TargetDataLayout, TyAbiInterface, VariantIdx, Variants,
 };
 use rustc_attr_ir::lang_items::LangItem;
-use rustc_errors::{Diag, DiagArgValue, DiagCtxtHandle, Diagnostic, IntoDiagArg, Level};
+use rustc_errors::{DiagArgValue, IntoDiagArg};
 use rustc_hir as hir;
 use rustc_hir::def_id::DefId;
 use rustc_macros::{StableHash, TyDecodable, TyEncodable, extension};
 use rustc_session::config::OptLevel;
-use rustc_span::{DUMMY_SP, ErrorGuaranteed, Span, Spanned, Symbol, bug, span_bug, sym};
+use rustc_span::{DUMMY_SP, ErrorGuaranteed, Span, Symbol, bug, span_bug, sym};
 use rustc_structures::Limit;
 use rustc_target::callconv::FnAbi;
 use rustc_target::spec::{HasTargetSpec, HasX86AbiOpt, Target, X86Abi};
@@ -28,19 +27,19 @@ use crate::ty::{self, CoroutineArgsExt, Ty, TyCtxt, TypeVisitableExt, Unnormaliz
 #[extension(pub trait IntegerExt)]
 impl abi::Integer {
     #[inline]
-    fn to_ty<'tcx>(&self, tcx: TyCtxt<'tcx>, signed: bool) -> Ty<'tcx> {
+    fn to_ty<'tcx>(&self, tcx: TyCtxt<'tcx>, signedness: Signedness) -> Ty<'tcx> {
         use abi::Integer::{I8, I16, I32, I64, I128};
-        match (*self, signed) {
-            (I8, false) => tcx.types.u8,
-            (I16, false) => tcx.types.u16,
-            (I32, false) => tcx.types.u32,
-            (I64, false) => tcx.types.u64,
-            (I128, false) => tcx.types.u128,
-            (I8, true) => tcx.types.i8,
-            (I16, true) => tcx.types.i16,
-            (I32, true) => tcx.types.i32,
-            (I64, true) => tcx.types.i64,
-            (I128, true) => tcx.types.i128,
+        match (*self, signedness) {
+            (I8, Signedness::Unsigned) => tcx.types.u8,
+            (I16, Signedness::Unsigned) => tcx.types.u16,
+            (I32, Signedness::Unsigned) => tcx.types.u32,
+            (I64, Signedness::Unsigned) => tcx.types.u64,
+            (I128, Signedness::Unsigned) => tcx.types.u128,
+            (I8, Signedness::Signed) => tcx.types.i8,
+            (I16, Signedness::Signed) => tcx.types.i16,
+            (I32, Signedness::Signed) => tcx.types.i32,
+            (I64, Signedness::Signed) => tcx.types.i64,
+            (I128, Signedness::Signed) => tcx.types.i128,
         }
     }
 
@@ -82,7 +81,7 @@ impl abi::Integer {
         repr: &ReprOptions,
         min_negative: i128,
         max_positive: u128,
-    ) -> (abi::Integer, bool) {
+    ) -> (abi::Integer, Signedness) {
         assert!(
             min_negative >= 0 || max_positive <= i128::MAX.cast_unsigned(),
             "No type can represent the full range of {min_negative}..={max_positive}",
@@ -101,15 +100,18 @@ impl abi::Integer {
 
         if let Some(ity) = repr.int {
             let discr = abi::Integer::from_attr(&tcx, ity);
-            let fit = if ity.is_signed() { signed_fit } else { unsigned_fit };
+            let fit = match ity.signedness() {
+                Signedness::Signed => signed_fit,
+                Signedness::Unsigned => unsigned_fit,
+            };
             if discr < fit {
                 bug!(
-                    "Integer::repr_discr: `#[repr]` hint too small for \
+                    "Integer::discr_range_of_repr: `#[repr]` hint too small for \
                       discriminant range of enum `{}`",
                     ty
                 )
             }
-            return (discr, ity.is_signed());
+            return (discr, ity.signedness());
         }
 
         let at_least = if repr.c() {
@@ -124,9 +126,9 @@ impl abi::Integer {
         // Pick the smallest fit. Prefer unsigned; that matches clang in cases where this makes a
         // difference (https://godbolt.org/z/h4xEasW1d) so it is crucial for repr(C).
         if unsigned_fit <= signed_fit {
-            (cmp::max(unsigned_fit, at_least), false)
+            (cmp::max(unsigned_fit, at_least), Signedness::Unsigned)
         } else {
-            (cmp::max(signed_fit, at_least), true)
+            (cmp::max(signed_fit, at_least), Signedness::Signed)
         }
     }
 }
@@ -175,7 +177,8 @@ impl Primitive {
     #[inline]
     fn to_ty<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Ty<'tcx> {
         match *self {
-            Primitive::Int(i, signed) => i.to_ty(tcx, signed),
+            Primitive::Bool => tcx.types.u8,
+            Primitive::Int(i, signedness) => i.to_ty(tcx, signedness),
             Primitive::Float(f) => f.to_ty(tcx),
             // FIXME(erikdesjardins): handle non-default addrspace ptr sizes
             Primitive::Pointer(_) => Ty::new_mut_ptr(tcx, tcx.types.unit),
@@ -187,11 +190,11 @@ impl Primitive {
     #[inline]
     fn to_int_ty<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Ty<'tcx> {
         match *self {
-            Primitive::Int(i, signed) => i.to_ty(tcx, signed),
+            Primitive::Bool => tcx.types.u8,
+            Primitive::Int(i, signedness) => i.to_ty(tcx, signedness),
             // FIXME(erikdesjardins): handle non-default addrspace ptr sizes
             Primitive::Pointer(_) => {
-                let signed = false;
-                tcx.data_layout().ptr_sized_integer().to_ty(tcx, signed)
+                tcx.data_layout().ptr_sized_integer().to_ty(tcx, Signedness::Unsigned)
             }
             Primitive::Float(_) => bug!("floats do not have an int type"),
         }
@@ -313,8 +316,8 @@ impl<'tcx> fmt::Display for LayoutError<'tcx> {
 }
 
 impl<'tcx> IntoDiagArg for LayoutError<'tcx> {
-    fn into_diag_arg(self, _: &mut Option<std::path::PathBuf>) -> DiagArgValue {
-        self.to_string().into_diag_arg(&mut None)
+    fn full_string(self) -> DiagArgValue {
+        self.to_string().full_string()
     }
 }
 
@@ -419,7 +422,7 @@ impl<'tcx> SizeSkeleton<'tcx> {
             ) => return Err(e),
         };
 
-        match *ty.kind() {
+        match ty.kind() {
             ty::Ref(_, pointee, _) | ty::RawPtr(pointee, _) => {
                 let non_zero = !ty.is_raw_ptr();
 
@@ -457,7 +460,7 @@ impl<'tcx> SizeSkeleton<'tcx> {
                     }
                     ty::Error(guar) => {
                         // Fixes ICE #124031
-                        return Err(tcx.arena.alloc(LayoutError::ReferencesError(*guar)));
+                        return Err(tcx.arena.alloc(LayoutError::ReferencesError(guar)));
                     }
                     _ => bug!(
                         "SizeSkeleton::compute({ty}): layout errored ({err:?}), yet \
@@ -902,7 +905,7 @@ where
                 }
             };
 
-            match *this.ty.kind() {
+            match this.ty.kind() {
                 ty::Bool
                 | ty::Char
                 | ty::Int(_)
@@ -946,7 +949,7 @@ where
                         // NOTE: using an fully monomorphized typing env and `unwrap`-ing
                         // the `Result` should always work because the type is always either
                         // `*mut ()` or `&'static mut ()`.
-                        let typing_env = ty::TypingEnv::fully_monomorphized();
+                        let typing_env = ty::TypingEnv::fully_monomorphized_no_rigid_aliases();
                         return TyMaybeWithLayout::TyAndLayout(TyAndLayout {
                             ty: this.ty,
                             ..tcx.layout_of(typing_env.as_query_input(unit_ptr_ty)).unwrap()
@@ -1045,10 +1048,12 @@ where
                 ty::Tuple(tys) => TyMaybeWithLayout::Ty(tys[i]),
 
                 // ADTs.
-                ty::Adt(def, args) => {
+                ty::Adt(def, args) | ty::View(def, args, _) => {
                     match this.variants {
                         Variants::Single { index } => {
                             let field = &def.variant(index).fields[FieldIdx::from_usize(i)];
+                            // Below we call `layout_of` which performs normalization, so we do not
+                            // need it here.
                             TyMaybeWithLayout::Ty(field.ty(tcx, args).skip_norm_wip())
                         }
                         Variants::Empty => panic!("there is no field in Variants::Empty types"),
@@ -1067,9 +1072,6 @@ where
                 | ty::Param(_)
                 | ty::Infer(_)
                 | ty::Error(_) => bug!("TyAndLayout::field: unexpected type `{}`", this.ty),
-
-                // FIXME(scrabsha)
-                ty::View(..) => unimplemented!(),
             }
         }
 
@@ -1101,7 +1103,7 @@ where
         // attributes in LLVM have compile-time cost even in unoptimized builds).
         let optimize = tcx.sess.opts.optimize != OptLevel::No;
 
-        let pointee_info = match *this.ty.kind() {
+        let pointee_info = match this.ty.kind() {
             ty::RawPtr(_, _) | ty::FnPtr(..) if offset.bytes() == 0 => {
                 Some(PointeeInfo { safe: None, size: Size::ZERO, align: Align::ONE })
             }
@@ -1425,14 +1427,8 @@ pub fn fn_can_unwind(tcx: TyCtxt<'_>, fn_def_id: Option<DefId>, abi: ExternAbi) 
 pub enum FnAbiError<'tcx> {
     /// Error produced by a `layout_of` call, while computing `FnAbi` initially.
     Layout(LayoutError<'tcx>),
-}
-
-impl<'a, 'b> Diagnostic<'a> for FnAbiError<'b> {
-    fn into_diag(self, dcx: DiagCtxtHandle<'a>, level: Level) -> Diag<'a> {
-        match self {
-            Self::Layout(e) => Diag::new(dcx, level, e.to_string()),
-        }
-    }
+    /// Error produced by the target specific code computing the `FnAbi`.
+    Target(rustc_target::callconv::FnAbiError<Ty<'tcx>>),
 }
 
 // FIXME(eddyb) maybe use something like this for an unified `fn_abi_of`, not
@@ -1476,9 +1472,14 @@ pub fn codegen_handle_fn_abi_err<'tcx>(
 ) -> ErrorGuaranteed {
     match err {
         FnAbiError::Layout(LayoutError::ReferencesError(guar)) => guar,
-        FnAbiError::Layout(LayoutError::SizeOverflow(_) | LayoutError::InvalidSimd { .. }) => {
-            tcx.dcx().emit_err(Spanned { span, node: err })
-        }
+        FnAbiError::Layout(
+            err @ (LayoutError::SizeOverflow(_) | LayoutError::InvalidSimd { .. }),
+        ) => tcx.dcx().struct_span_err(span, err.to_string()).emit_err(),
+        FnAbiError::Target(err) => match err {
+            rustc_target::callconv::FnAbiError::UnsizedTypeInCAbi(ty) => tcx
+                .dcx()
+                .emit_err(crate::diagnostics::AbiErrorUnsupportedUnsizedParameter { span, ty }),
+        },
         _ => match fn_abi_request {
             FnAbiRequest::OfFnPtr { sig, extra_args } => {
                 span_bug!(span, "`fn_abi_of_fn_ptr({sig}, {extra_args:?})` failed: {err:?}",);

@@ -16,6 +16,7 @@ LL |     fn a(&self) -> isize {
 error[E0599]: no method named `a` found for reference `&Self` in the current scope
   --> $DIR/self-param-after-const-param.rs:6:14
    |
+LL |     fn b(&self) -> isize {
 LL |         self.a() + 2
    |              ^ this is an associated function, not a method
    |
@@ -23,6 +24,7 @@ LL |         self.a() + 2
 note: the candidate is defined in the trait `Foo`
   --> $DIR/self-param-after-const-param.rs:4:5
    |
+LL | trait Foo {
 LL |     fn a(const N: usize, self: [isize; N]) -> isize;
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 help: use associated function syntax instead

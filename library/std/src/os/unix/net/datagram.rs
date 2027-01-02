@@ -63,6 +63,7 @@ const MSG_NOSIGNAL: core::ffi::c_int = 0x0;
 /// }
 /// ```
 #[stable(feature = "unix_socket", since = "1.10.0")]
+#[repr(transparent)]
 pub struct UnixDatagram(Socket);
 
 #[stable(feature = "unix_socket", since = "1.10.0")]
@@ -722,6 +723,7 @@ impl UnixDatagram {
     /// use std::time::Duration;
     ///
     /// fn main() -> std::io::Result<()> {
+    /// #   if cfg!(skip_unsupported_miri_tests) { return Ok(()); }
     ///     let sock = UnixDatagram::unbound()?;
     ///     sock.set_read_timeout(Some(Duration::new(1, 0)))
     ///         .expect("`UnixDatagram::set_read_timeout` should not fail");
@@ -769,6 +771,7 @@ impl UnixDatagram {
     /// use std::time::Duration;
     ///
     /// fn main() -> std::io::Result<()> {
+    /// #   if cfg!(skip_unsupported_miri_tests) { return Ok(()); }
     ///     let sock = UnixDatagram::unbound()?;
     ///     sock.set_write_timeout(Some(Duration::new(1, 0)))
     ///         .expect("`UnixDatagram::set_write_timeout` should not fail");
@@ -809,6 +812,7 @@ impl UnixDatagram {
     /// use std::time::Duration;
     ///
     /// fn main() -> std::io::Result<()> {
+    /// #   if cfg!(skip_unsupported_miri_tests) { return Ok(()); }
     ///     let sock = UnixDatagram::unbound()?;
     ///     sock.set_read_timeout(Some(Duration::new(1, 0)))
     ///         .expect("`UnixDatagram::set_read_timeout` should not fail");
@@ -832,6 +836,7 @@ impl UnixDatagram {
     /// use std::time::Duration;
     ///
     /// fn main() -> std::io::Result<()> {
+    /// #   if cfg!(skip_unsupported_miri_tests) { return Ok(()); }
     ///     let sock = UnixDatagram::unbound()?;
     ///     sock.set_write_timeout(Some(Duration::new(1, 0)))
     ///         .expect("`UnixDatagram::set_write_timeout` should not fail");
@@ -854,6 +859,7 @@ impl UnixDatagram {
     /// use std::os::unix::net::UnixDatagram;
     ///
     /// fn main() -> std::io::Result<()> {
+    /// #   if cfg!(skip_unsupported_miri_tests) { return Ok(()); }
     ///     let sock = UnixDatagram::unbound()?;
     ///     sock.set_nonblocking(true).expect("`UnixDatagram::set_nonblocking` should not fail");
     ///     Ok(())
@@ -1034,7 +1040,7 @@ impl AsFd for UnixDatagram {
     }
 }
 
-// SAFETY: It's a tower of 1-field wrappers around OwnedFd.
+// SAFETY: It's a tower of 1-field transparent wrappers around OwnedFd.
 // No methods to close the socket, no methods with safety preconditions,
 // other than the fd being valid.
 unsafe_impl_fd_asrefs!(UnixDatagram);

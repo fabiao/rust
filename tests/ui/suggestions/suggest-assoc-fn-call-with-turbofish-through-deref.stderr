@@ -1,6 +1,7 @@
 error[E0599]: no method named `hello` found for struct `RefMut<'_, HasAssocMethod>` in the current scope
   --> $DIR/suggest-assoc-fn-call-with-turbofish-through-deref.rs:11:11
    |
+LL |     let state = shared_state.borrow_mut();
 LL |     state.hello();
    |           ^^^^^ this is an associated function, not a method
    |
@@ -8,6 +9,7 @@ LL |     state.hello();
 note: the candidate is defined in an impl for the type `HasAssocMethod`
   --> $DIR/suggest-assoc-fn-call-with-turbofish-through-deref.rs:6:5
    |
+LL | impl HasAssocMethod {
 LL |     fn hello() {}
    |     ^^^^^^^^^^
 help: use associated function syntax instead

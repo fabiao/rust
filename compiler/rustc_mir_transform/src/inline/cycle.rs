@@ -27,24 +27,32 @@ fn should_recurse<'tcx>(tcx: TyCtxt<'tcx>, callee: ty::Instance<'tcx>) -> bool {
         // These have MIR and if that MIR is inlined, instantiated and then inlining is run
         // again, a function item can end up getting inlined. Thus we'll be able to cause
         // a cycle that way
-        InstanceKind::Shim(ShimKind::VTable(_))
-        | InstanceKind::Shim(ShimKind::Reify(..))
-        | InstanceKind::Shim(ShimKind::FnPtr(..))
-        | InstanceKind::Shim(ShimKind::ClosureOnce { .. })
-        | InstanceKind::Shim(ShimKind::ConstructCoroutineInClosure { .. })
-        | InstanceKind::Shim(ShimKind::ThreadLocal { .. })
-        | InstanceKind::Shim(ShimKind::Clone(..)) => {}
+        InstanceKind::Shim(
+            ShimKind::VTable(_)
+            | ShimKind::Reify(..)
+            | ShimKind::FnPtr(..)
+            | ShimKind::ClosureOnce { .. }
+            | ShimKind::ConstructCoroutineInClosure { .. }
+            | ShimKind::ThreadLocal(..)
+            | ShimKind::Clone(..),
+        ) => {}
 
         // This shim does not call any other functions, thus there can be no recursion.
-        InstanceKind::Shim(ShimKind::FnAddrAsPtr(..) | ShimKind::FnPtrFromPtr(..)) => return false,
+        InstanceKind::Shim(
+            ShimKind::FnAddrAsPtr(..)
+            | ShimKind::FnPtrFromPtr(..)
+            | ShimKind::FnStaticInstance(..)
+            | ShimKind::FnStaticAsPtr(..),
+        ) => return false,
 
         // FIXME: A not fully instantiated drop shim can cause ICEs if one attempts to
-        // have its MIR built. Likely oli-obk just screwed up the `ParamEnv`s, so this
-        // needs some more analysis.
-        InstanceKind::Shim(ShimKind::DropGlue(..))
-        | InstanceKind::Shim(ShimKind::FutureDropPoll(..))
-        | InstanceKind::Shim(ShimKind::AsyncDropGlue(..))
-        | InstanceKind::Shim(ShimKind::AsyncDropGlueCtor(..)) => {
+        // have its MIR built. See the discussion in #127030.
+        InstanceKind::Shim(
+            ShimKind::DropGlue(..)
+            | ShimKind::FutureDropPoll(..)
+            | ShimKind::AsyncDropGlue(..)
+            | ShimKind::AsyncDropGlueCtor(..),
+        ) => {
             if callee.has_param() {
                 return false;
             }
@@ -155,7 +163,7 @@ pub(crate) fn mir_callgraph_cyclic<'tcx>(
 ) -> Option<&'tcx UnordSet<LocalDefId>> {
     assert!(
         !tcx.is_constructor(root.to_def_id()),
-        "you should not call `mir_callgraph_reachable` on enum/struct constructor functions"
+        "you should not call `mir_callgraph_cyclic` on enum/struct constructor functions"
     );
 
     // FIXME(-Znext-solver=no): Remove this hack when trait solver overflow can return an error.
@@ -163,11 +171,11 @@ pub(crate) fn mir_callgraph_cyclic<'tcx>(
     // grows as we recurse into the call graph. If we use the same recursion limit here and in the
     // solver, the solver hits the limit first and emits a fatal error. But if we use a reduced
     // limit, we will hit the limit first and give up on looking for inlining. And in any case,
-    // the default recursion limits are quite generous for us. If we need to recurse 64 times
+    // the default recursion limits are quite generous for us. If we need to recurse 16 times
     // into the call graph, we're probably not going to find any useful MIR inlining.
     let recursion_limit = tcx.recursion_limit() / 8;
     let mut involved = FxHashSet::default();
-    let typing_env = ty::TypingEnv::post_analysis(tcx, root);
+    let typing_env = ty::TypingEnv::post_analysis_no_rigid_aliases(tcx, root);
     let root_instance =
         ty::Instance::new_raw(root.to_def_id(), ty::GenericArgs::identity_for_item(tcx, root));
     if !should_recurse(tcx, root_instance) {
@@ -206,21 +214,21 @@ pub(crate) fn mir_inliner_callees<'tcx>(
     };
     let mut calls = FxIndexSet::default();
     for bb_data in body.basic_blocks.iter() {
-        let terminator = bb_data.terminator();
+        let terminator = &bb_data.terminator;
         if let TerminatorKind::Call { func, args: call_args, .. } = &terminator.kind {
             let ty = func.ty(&body.local_decls, tcx);
             let ty::FnDef(def_id, generic_args) = ty.kind() else {
                 continue;
             };
-            let call = if tcx.is_rustc_intrinsic(*def_id, sym::const_eval_select) {
+            let call = if tcx.is_rustc_intrinsic(def_id, sym::const_eval_select) {
                 let func = &call_args[2].node;
                 let ty = func.ty(&body.local_decls, tcx);
                 let ty::FnDef(def_id, generic_args) = ty.kind() else {
                     continue;
                 };
-                (*def_id, *generic_args)
+                (def_id, generic_args)
             } else {
-                (*def_id, *generic_args)
+                (def_id, generic_args)
             };
             calls.insert(call);
         }

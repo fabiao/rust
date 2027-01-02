@@ -35,6 +35,10 @@ impl<'tcx> TransformTy<'tcx> {
     pub(crate) fn new(tcx: TyCtxt<'tcx>, options: TransformTyOptions) -> Self {
         TransformTy { tcx, options, parents: Vec::new() }
     }
+
+    fn typing_env() -> ty::TypingEnv<'tcx> {
+        ty::TypingEnv::fully_monomorphized_no_rigid_aliases()
+    }
 }
 
 /// Transforms a ty:Ty for being encoded and used in the substitution dictionary.
@@ -68,7 +72,7 @@ impl<'tcx> TypeFolder<TyCtxt<'tcx>> for TransformTy<'tcx> {
 
             // Don't transform the type of the array length and keep it as `usize`.
             // This is required for `try_to_target_usize` to work correctly.
-            &ty::Array(inner, len) => {
+            ty::Array(inner, len) => {
                 let inner = self.fold_ty(inner);
                 Ty::new_array_with_const_len(self.tcx, inner, len)
             }
@@ -137,7 +141,7 @@ impl<'tcx> TypeFolder<TyCtxt<'tcx>> for TransformTy<'tcx> {
             ty::Adt(..) if t.is_c_void(self.tcx) => self.tcx.types.unit,
 
             ty::Adt(adt_def, args) => {
-                if adt_def.repr().transparent() && adt_def.is_struct() && !self.parents.contains(&t)
+                if adt_def.repr().transparent() && !adt_def.is_enum() && !self.parents.contains(&t)
                 {
                     // Don't transform repr(transparent) types with an user-defined CFI encoding to
                     // preserve the user-defined CFI encoding.
@@ -145,7 +149,8 @@ impl<'tcx> TypeFolder<TyCtxt<'tcx>> for TransformTy<'tcx> {
                         return t;
                     }
                     let variant = adt_def.non_enum_variant();
-                    let typing_env = ty::TypingEnv::post_analysis(self.tcx, variant.def_id);
+                    let typing_env =
+                        ty::TypingEnv::post_analysis_no_rigid_aliases(self.tcx, variant.def_id);
                     let field = variant.fields.iter().find(|field| {
                         let ty = self.tcx.type_of(field.did).instantiate_identity().skip_norm_wip();
                         let is_zst = self
@@ -156,8 +161,8 @@ impl<'tcx> TypeFolder<TyCtxt<'tcx>> for TransformTy<'tcx> {
                     });
                     if let Some(field) = field {
                         let ty0 = self.tcx.normalize_erasing_regions(
-                            ty::TypingEnv::fully_monomorphized(),
-                            field.ty(self.tcx, *args),
+                            Self::typing_env(),
+                            field.ty(self.tcx, args),
                         );
                         // Generalize any repr(transparent) user-defined type that is either a
                         // pointer or reference, and either references itself or any other type that
@@ -212,16 +217,17 @@ impl<'tcx> TypeFolder<TyCtxt<'tcx>> for TransformTy<'tcx> {
 
             ty::FnPtr(..) => {
                 if self.options.contains(TransformTyOptions::GENERALIZE_POINTERS) {
-                    Ty::new_imm_ptr(self.tcx, self.tcx.types.unit)
+                    Ty::new_mut_ptr(self.tcx, self.tcx.types.unit)
                 } else {
                     t.super_fold_with(self)
                 }
             }
 
-            ty::Alias(..) => self.fold_ty(self.tcx.normalize_erasing_regions(
-                ty::TypingEnv::fully_monomorphized(),
-                Unnormalized::new_wip(t),
-            )),
+            ty::Alias(..) => {
+                let ty::PseudoCanonicalInput { typing_env, value: t } =
+                    ty::TypingEnv::fully_monomorphized_invalidating_rigid_aliases(self.tcx, t);
+                self.fold_ty(self.tcx.normalize_erasing_regions(typing_env, t))
+            }
 
             ty::Bound(..) | ty::Error(..) | ty::Infer(..) | ty::Param(..) | ty::Placeholder(..) => {
                 bug!("fold_ty: unexpected `{:?}`", t.kind());
@@ -248,7 +254,11 @@ fn may_be_called_through_vtable(tcx: TyCtxt<'_>, method_id: DefId) -> bool {
 /// its principal trait, and the associated types of the trait and its supertraits as its
 /// projections), for self to be transformed into when performing type erasure.
 #[instrument(skip(tcx), ret)]
-fn trait_object_ty<'tcx>(tcx: TyCtxt<'tcx>, poly_trait_ref: ty::PolyTraitRef<'tcx>) -> Ty<'tcx> {
+fn trait_object_ty<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: ty::TypingEnv<'tcx>,
+    poly_trait_ref: ty::PolyTraitRef<'tcx>,
+) -> Ty<'tcx> {
     if poly_trait_ref.has_non_region_param() {
         bug!("trait_object_ty: unexpected non-region param in `{:?}`", poly_trait_ref);
     }
@@ -256,6 +266,7 @@ fn trait_object_ty<'tcx>(tcx: TyCtxt<'tcx>, poly_trait_ref: ty::PolyTraitRef<'tc
         ty::ExistentialPredicate::Trait(ty::ExistentialTraitRef::erase_self_ty(tcx, trait_ref))
     });
     let mut assoc_predicates: Vec<_> = traits::supertraits(tcx, poly_trait_ref)
+        .map(Unnormalized::skip_norm_wip)
         .flat_map(|super_poly_trait_ref| {
             tcx.associated_items(super_poly_trait_ref.def_id())
                 .in_definition_order()
@@ -271,7 +282,7 @@ fn trait_object_ty<'tcx>(tcx: TyCtxt<'tcx>, poly_trait_ref: ty::PolyTraitRef<'tc
                         let projection_term =
                             ty::AliasTerm::new_from_args(tcx, kind, super_trait_ref.args);
                         let term = tcx.normalize_erasing_regions(
-                            ty::TypingEnv::fully_monomorphized(),
+                            typing_env,
                             Unnormalized::new_wip(projection_term.to_term(tcx, ty::IsRigid::No)),
                         );
                         ty::ExistentialPredicate::Projection(
@@ -307,12 +318,13 @@ fn trait_object_ty<'tcx>(tcx: TyCtxt<'tcx>, poly_trait_ref: ty::PolyTraitRef<'tc
 /// ```
 fn transform_closure_like<'tcx>(
     tcx: TyCtxt<'tcx>,
+    typing_env: ty::TypingEnv<'tcx>,
     mut instance: Instance<'tcx>,
 ) -> Option<Instance<'tcx>> {
     if !tcx.is_closure_like(instance.def_id()) {
         return None;
     }
-    let closure_like_ty = instance.ty(tcx, ty::TypingEnv::fully_monomorphized());
+    let closure_like_ty = instance.ty(tcx, typing_env);
     let (trait_id, call_method_id, inputs) = match closure_like_ty.kind() {
         ty::Closure(_, args) => {
             let closure_args = args.as_closure();
@@ -375,7 +387,7 @@ fn transform_closure_like<'tcx>(
     });
     let concrete_args = tcx.mk_args_trait(closure_like_ty, inputs.map(Into::into));
     let trait_ref = ty::TraitRef::new_from_args(tcx, trait_id, concrete_args);
-    let self_ty = trait_object_ty(tcx, ty::Binder::dummy(trait_ref));
+    let self_ty = trait_object_ty(tcx, typing_env, ty::Binder::dummy(trait_ref));
     let abstract_args = tcx.mk_args_trait(self_ty, trait_ref.args.into_iter().skip(1));
 
     instance.def = ty::InstanceKind::Virtual(call_method_id, 0);
@@ -450,6 +462,7 @@ fn transform_drop_glue<'tcx>(tcx: TyCtxt<'tcx>, mut instance: Instance<'tcx>) ->
 /// ```
 fn transform_impl_method<'tcx>(
     tcx: TyCtxt<'tcx>,
+    typing_env: ty::TypingEnv<'tcx>,
     mut instance: Instance<'tcx>,
 ) -> Option<Instance<'tcx>> {
     let assoc = tcx.opt_associated_item(instance.def_id())?;
@@ -462,12 +475,23 @@ fn transform_impl_method<'tcx>(
     let impl_id = tcx.parent(instance.def_id());
     let trait_ref = tcx.instantiate_and_normalize_erasing_regions(
         instance.args,
-        ty::TypingEnv::fully_monomorphized(),
+        typing_env,
         tcx.impl_trait_ref(impl_id),
     );
-    let self_ty = trait_object_ty(tcx, ty::Binder::dummy(trait_ref));
-    instance.def = ty::InstanceKind::Virtual(method_id, 0);
+    let self_ty = trait_object_ty(tcx, typing_env, ty::Binder::dummy(trait_ref));
     let abstract_args = tcx.mk_args_trait(self_ty, trait_ref.args.into_iter().skip(1));
+    if tcx.instantiate_and_check_impossible_clauses((trait_ref.def_id, abstract_args)) {
+        // Skip rewriting the instance if the trait object's clauses cannot be satisfied. Otherwise,
+        // if we attempt to normalize `<dyn Trait<Assoc = V>>::Assoc`, the new solver will ICE after
+        // failing to check the clauses.
+        //
+        // In cases of ambiguity we continue to transform the instance. Because
+        // `#![recursion_limit]` affects ambiguity and varies by crate, we can otherwise end up in a
+        // situation where the callee crate skips transform due to a low recursion limit, but a
+        // caller crate does not. This would lead to a crash at runtime.
+        return None;
+    }
+    instance.def = ty::InstanceKind::Virtual(method_id, 0);
     instance.args = instance.args.rebase_onto(tcx, impl_id, abstract_args);
     Some(instance)
 }
@@ -512,6 +536,10 @@ pub(crate) fn transform_instance<'tcx>(
     instance: Instance<'tcx>,
     options: TransformTyOptions,
 ) -> Instance<'tcx> {
+    let ty::PseudoCanonicalInput { typing_env, value: instance } =
+        ty::TypingEnv::fully_monomorphized_invalidating_rigid_aliases(tcx, instance);
+    let instance = instance.skip_norm_wip();
+
     // If the USE_CONCRETE_SELF option is set, type erasure is not performed for the instances
     // that may also be called directly (i.e., type ids are encoded for them as is). The
     // USE_CONCRETE_SELF option is set for encoding methods as concrete types for being attached
@@ -536,9 +564,9 @@ pub(crate) fn transform_instance<'tcx>(
         //   them as is).
         ty::InstanceKind::Item(..) => {
             if erase_self {
-                transform_closure_like(tcx, instance)
-                    .or_else(|| transform_impl_method(tcx, instance))
-                    .or_else(|| transform_provided_method(tcx, instance))
+                transform_closure_like(tcx, typing_env, instance)
+                    .or_else(|| transform_impl_method(tcx, typing_env, instance))
+                    .or_else(|| transform_provided_method(tcx, typing_env, instance))
                     .unwrap_or(instance)
             } else {
                 instance
@@ -563,14 +591,16 @@ pub(crate) fn transform_instance<'tcx>(
             if tcx.is_lang_item(def_id, LangItem::DropGlue) {
                 transform_drop_glue(tcx, instance)
             } else {
-                transform_virtual_call(tcx, instance)
+                transform_virtual_call(tcx, typing_env, instance)
             }
         }
 
         // VTableShims (i.e., shims for trait methods that receive an unsizeable `self: Self`):
         // have their type ids adjusted to the type id expected in the call sites for the entry in
         // the vtable (see transform_vtable_shim).
-        ty::InstanceKind::Shim(ty::ShimKind::VTable(..)) => transform_vtable_shim(tcx, instance),
+        ty::InstanceKind::Shim(ty::ShimKind::VTable(..)) => {
+            transform_vtable_shim(tcx, typing_env, instance).unwrap_or(instance)
+        }
 
         // ReifyShims (i.e., fn pointers created for methods that can not be directly reified,
         // such as virtual methods and methods with #[track_caller]):
@@ -586,7 +616,7 @@ pub(crate) fn transform_instance<'tcx>(
         // kcfi::typeid_for_instance), so type erasure is not performed for them.
         ty::InstanceKind::Shim(ty::ShimKind::Reify(..)) => {
             if erase_self {
-                transform_impl_method(tcx, instance).unwrap_or(instance)
+                transform_impl_method(tcx, typing_env, instance).unwrap_or(instance)
             } else {
                 instance
             }
@@ -598,8 +628,8 @@ pub(crate) fn transform_instance<'tcx>(
         // performed for them (see transform_impl_method and transform_provided_method).
         ty::InstanceKind::Shim(ty::ShimKind::FnPtr(..)) => {
             if erase_self {
-                transform_impl_method(tcx, instance)
-                    .or_else(|| transform_provided_method(tcx, instance))
+                transform_impl_method(tcx, typing_env, instance)
+                    .or_else(|| transform_provided_method(tcx, typing_env, instance))
                     .unwrap_or(instance)
             } else {
                 instance
@@ -619,7 +649,7 @@ pub(crate) fn transform_instance<'tcx>(
         // so type erasure is performed for them (see transform_closure_like).
         ty::InstanceKind::Shim(ty::ShimKind::ConstructCoroutineInClosure { .. }) => {
             if erase_self {
-                transform_closure_like(tcx, instance).unwrap_or(instance)
+                transform_closure_like(tcx, typing_env, instance).unwrap_or(instance)
             } else {
                 instance
             }
@@ -644,7 +674,7 @@ pub(crate) fn transform_instance<'tcx>(
             ty::ShimKind::FutureDropPoll(..) | ty::ShimKind::AsyncDropGlue(..),
         ) => {
             if erase_self {
-                transform_closure_like(tcx, instance).unwrap_or(instance)
+                transform_closure_like(tcx, typing_env, instance).unwrap_or(instance)
             } else {
                 instance
             }
@@ -660,13 +690,17 @@ pub(crate) fn transform_instance<'tcx>(
         // (i.e., type ids are encoded for them as is).
         ty::InstanceKind::Shim(ty::ShimKind::Clone(..)) => instance,
 
-        // FnAddrAsPtrShims and FnPtrFromPtrShims (i.e., compiler-generated `<T as FnPtr>::as_ptr`
-        // and `<T as FnPtr>::from_ptr` implementations): the FnPtr trait is not dyn compatible, so
-        // they can not be called through a vtable and are not transformed (i.e., type ids are
-        // encoded for them as is).
-        ty::InstanceKind::Shim(ty::ShimKind::FnAddrAsPtr(..) | ty::ShimKind::FnPtrFromPtr(..)) => {
-            instance
-        }
+        // FnAddrAsPtrShims, FnPtrFromPtrShims, FnStaticInstanceShims and FnStaticAsPtrShims
+        // (i.e., compiler-generated `<T as FnAddr>::as_ptr`, `<T as FnPtr>::from_ptr`,
+        // `<T as FnStatic>::INSTANCE` and `<T as FnStatic>::as_fn` implementations): the traits are
+        // not dyn compatible, so they can not be called through a vtable and are not transformed
+        // (i.e., type ids are encoded for them as is).
+        ty::InstanceKind::Shim(
+            ty::ShimKind::FnAddrAsPtr(..)
+            | ty::ShimKind::FnPtrFromPtr(..)
+            | ty::ShimKind::FnStaticInstance(..)
+            | ty::ShimKind::FnStaticAsPtr(..),
+        ) => instance,
 
         // AsyncDropGlueCtorShims (i.e., `core::future::async_drop::async_drop_in_place::<'_,
         // T>`, the constructors of the async drop glue coroutines): do not implement any trait
@@ -713,6 +747,7 @@ pub(crate) fn transform_instance<'tcx>(
 /// ```
 fn transform_provided_method<'tcx>(
     tcx: TyCtxt<'tcx>,
+    typing_env: ty::TypingEnv<'tcx>,
     mut instance: Instance<'tcx>,
 ) -> Option<Instance<'tcx>> {
     let assoc = tcx.opt_associated_item(instance.def_id())?;
@@ -725,12 +760,15 @@ fn transform_provided_method<'tcx>(
     }
     let trait_id = tcx.parent(method_id);
     let trait_ref = tcx.normalize_erasing_regions(
-        ty::TypingEnv::fully_monomorphized(),
+        typing_env,
         Unnormalized::new_wip(TraitRef::from_assoc(tcx, trait_id, instance.args)),
     );
-    let self_ty = trait_object_ty(tcx, ty::Binder::dummy(trait_ref));
-    instance.def = ty::InstanceKind::Virtual(method_id, 0);
+    let self_ty = trait_object_ty(tcx, typing_env, ty::Binder::dummy(trait_ref));
     let abstract_args = tcx.mk_args_trait(self_ty, trait_ref.args.into_iter().skip(1));
+    if tcx.instantiate_and_check_impossible_clauses((trait_ref.def_id, abstract_args)) {
+        return None;
+    }
+    instance.def = ty::InstanceKind::Virtual(method_id, 0);
     instance.args = instance.args.rebase_onto(tcx, trait_id, abstract_args);
     Some(instance)
 }
@@ -756,14 +794,18 @@ fn transform_provided_method<'tcx>(
 /// let x: &dyn Trait1 = &Type1;
 /// x.foo(); // The virtual method call is transformed into <dyn Trait1 as Trait1>::foo.
 /// ```
-fn transform_virtual_call<'tcx>(tcx: TyCtxt<'tcx>, mut instance: Instance<'tcx>) -> Instance<'tcx> {
+fn transform_virtual_call<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: ty::TypingEnv<'tcx>,
+    mut instance: Instance<'tcx>,
+) -> Instance<'tcx> {
     // Virtual method calls are either drop glue calls (handled above) or calls to trait methods,
     // so they always have a defining trait.
-    let trait_id = tcx.trait_of_assoc(instance.def_id()).unwrap_or_else(|| {
+    let Some(trait_id) = tcx.trait_of_assoc(instance.def_id()) else {
         bug!("transform_virtual_call: couldn't get defining trait of `{:?}`", instance.def_id())
-    });
+    };
     let trait_ref = ty::TraitRef::from_assoc(tcx, trait_id, instance.args);
-    let self_ty = trait_object_ty(tcx, ty::Binder::dummy(trait_ref));
+    let self_ty = trait_object_ty(tcx, typing_env, ty::Binder::dummy(trait_ref));
     instance.args = tcx.mk_args_trait(self_ty, instance.args.into_iter().skip(1));
     instance
 }
@@ -771,7 +813,8 @@ fn transform_virtual_call<'tcx>(tcx: TyCtxt<'tcx>, mut instance: Instance<'tcx>)
 /// Adjusts the type ids of VTableShims to the type id expected in the call sites for the entry in
 /// the vtable by transforming self into a trait object of the trait that defines the method, to
 /// match the type erasure performed during code generation at call sites (see
-/// transform_virtual_call).
+/// transform_virtual_call). Returns None if the trait object type of the vtable is never
+/// callable.
 ///
 /// E.g.:
 ///
@@ -781,14 +824,22 @@ fn transform_virtual_call<'tcx>(tcx: TyCtxt<'tcx>, mut instance: Instance<'tcx>)
 /// // <dyn FnOnce() as FnOnce()>::call_once receives an unsizeable `self: Self`, so the
 /// // VTableShim for it in the vtable is transformed into <dyn FnOnce() as FnOnce()>::call_once.
 /// ```
-fn transform_vtable_shim<'tcx>(tcx: TyCtxt<'tcx>, mut instance: Instance<'tcx>) -> Instance<'tcx> {
-    // VTableShims are only created for trait methods (see Instance::expect_resolve_for_vtable),
+fn transform_vtable_shim<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    typing_env: ty::TypingEnv<'tcx>,
+    mut instance: Instance<'tcx>,
+) -> Option<Instance<'tcx>> {
+    // VTableShims are only created for trait methods (see Instance::resolve_for_vtable),
     // so they always have a defining trait.
     let trait_id = tcx.trait_of_assoc(instance.def_id()).unwrap_or_else(|| {
         bug!("transform_vtable_shim: couldn't get defining trait of `{:?}`", instance.def_id())
     });
     let trait_ref = ty::TraitRef::new_from_args(tcx, trait_id, instance.args);
-    let self_ty = trait_object_ty(tcx, ty::Binder::dummy(trait_ref));
-    instance.args = tcx.mk_args_trait(self_ty, trait_ref.args.into_iter().skip(1));
-    instance
+    let self_ty = trait_object_ty(tcx, typing_env, ty::Binder::dummy(trait_ref));
+    let abstract_args = tcx.mk_args_trait(self_ty, trait_ref.args.into_iter().skip(1));
+    if tcx.instantiate_and_check_impossible_clauses((trait_ref.def_id, abstract_args)) {
+        return None;
+    }
+    instance.args = abstract_args;
+    Some(instance)
 }

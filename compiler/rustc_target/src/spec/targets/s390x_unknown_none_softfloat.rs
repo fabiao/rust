@@ -2,7 +2,7 @@ use rustc_abi::{Align, Endian};
 
 use crate::spec::{
     Arch, Cc, CfgAbi, LinkerFlavor, Lld, PanicStrategy, RelocModel, RustcAbi, SanitizerSet,
-    StackProbeType, Target, TargetMetadata, TargetOptions,
+    StackProbeType, StdCrate, StdSupport, Target, TargetMetadata, TargetOptions,
 };
 
 pub(crate) fn target() -> Target {
@@ -14,14 +14,14 @@ pub(crate) fn target() -> Target {
         linker_flavor: LinkerFlavor::Gnu(Cc::No, Lld::Yes),
         linker: Some("rust-lld".into()),
         max_atomic_width: Some(128),
-        min_global_align: Some(Align::from_bits(16).unwrap()),
+        min_global_align: Some(Align::TWO),
         panic_strategy: PanicStrategy::Abort,
         relocation_model: RelocModel::Static,
         rustc_abi: Some(RustcAbi::Softfloat),
         stack_probes: StackProbeType::Inline,
         supported_sanitizers: SanitizerSet::KERNELADDRESS,
         supports_fentry: true,
-        ..Default::default()
+        ..
     };
 
     Target {
@@ -31,6 +31,7 @@ pub(crate) fn target() -> Target {
             host_tools: Some(false),
             std: Some(false),
             tier: Some(2),
+            standard_library_support: StdSupport::from_crate(StdCrate::Alloc),
         },
         arch: Arch::S390x,
         data_layout: "E-S64-m:e-i1:8:16-i8:8:16-i64:64-f128:64-v128:64-a:8:16-n32:64".into(),

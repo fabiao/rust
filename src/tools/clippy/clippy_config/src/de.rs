@@ -5,7 +5,7 @@ use rustc_attr_ir::RustcVersion;
 use rustc_attr_parsing::parse_version;
 use rustc_errors::{DiagCtxtHandle, DiagMessage};
 use rustc_session::Session;
-use rustc_session::config::ErrorOutputType;
+use rustc_session::output::ErrorOutputType;
 use rustc_span::edit_distance::edit_distance;
 use rustc_span::{BytePos, Pos as _, Span, Spanned, Symbol};
 use std::collections::{HashMap, HashSet};
@@ -544,7 +544,7 @@ macro_rules! deserialize_table {
             match &**key.get_ref() {
                 $($name_str => {
                     // Duplicate keys are handled by the toml parser
-                    $name = <$ty as crate::de::Deserialize>::deserialize($dcx, value.into());
+                    $name = <$ty as crate::de::Deserialize>::deserialize($dcx, value);
                 },)+
                 _ => {
                     const NAMES: &[&str] = &[$($name_str),*];

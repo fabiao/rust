@@ -1,6 +1,6 @@
 use crate::spec::{
     Arch, Cc, LinkerFlavor, Lld, PanicStrategy, RelroLevel, RustcAbi, SanitizerSet, StackProbeType,
-    Target, TargetMetadata, TargetOptions,
+    StdCrate, StdSupport, Target, TargetMetadata, TargetOptions,
 };
 
 pub(crate) fn target() -> Target {
@@ -17,10 +17,10 @@ pub(crate) fn target() -> Target {
         rustc_abi: Some(RustcAbi::Softfloat),
         features: "-mmx,-sse,-sse2,-sse3,-ssse3,-sse4.1,-sse4.2,-avx,-avx2,+soft-float".into(),
         supported_sanitizers: SanitizerSet::KCFI | SanitizerSet::KERNELADDRESS,
+        supports_fentry: true,
         disable_redzone: true,
         panic_strategy: PanicStrategy::Abort,
-        c_int_width: 32,
-        ..Default::default()
+        ..
     };
     Target {
         llvm_target: "i686-unknown-none-elf".into(),
@@ -29,6 +29,7 @@ pub(crate) fn target() -> Target {
             tier: Some(3),
             host_tools: Some(false),
             std: Some(false),
+            standard_library_support: StdSupport::from_crate(StdCrate::Alloc),
         },
         pointer_width: 32,
         data_layout:

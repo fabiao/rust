@@ -154,10 +154,11 @@ impl<T> OnceCell<T> {
 
         // SAFETY: This is the only place where we set the slot, no races
         // due to reentrancy/concurrency are possible, and we've
-        // checked that slot is currently `None`, so this write
-        // maintains the `inner`'s invariant.
-        let slot = unsafe { &mut *self.inner.get() };
-        Ok(slot.insert(value))
+        // checked that slot is currently `None`, so this write maintains
+        // the `inner`'s invariant and skipping the drop glue is fine.
+        unsafe { self.inner.get().write(Some(value)) };
+        // SAFETY: the slot was just initialized above.
+        Ok(unsafe { self.get().unwrap_unchecked() })
     }
 
     /// Gets the contents of the cell, initializing it to `f()`
@@ -205,8 +206,6 @@ impl<T> OnceCell<T> {
     /// # Examples
     ///
     /// ```
-    /// #![feature(once_cell_get_mut)]
-    ///
     /// use std::cell::OnceCell;
     ///
     /// let mut cell = OnceCell::new();
@@ -220,7 +219,7 @@ impl<T> OnceCell<T> {
     /// assert_eq!(*value, 94);
     /// ```
     #[inline]
-    #[unstable(feature = "once_cell_get_mut", issue = "121641")]
+    #[stable(feature = "once_cell_get_mut", since = "CURRENT_RUSTC_VERSION")]
     pub fn get_mut_or_init<F>(&mut self, f: F) -> &mut T
     where
         F: FnOnce() -> T,
@@ -282,7 +281,7 @@ impl<T> OnceCell<T> {
     /// # Examples
     ///
     /// ```
-    /// #![feature(once_cell_get_mut)]
+    /// #![feature(once_cell_try)]
     ///
     /// use std::cell::OnceCell;
     ///
@@ -299,7 +298,7 @@ impl<T> OnceCell<T> {
     /// *value += 2;
     /// assert_eq!(cell.get(), Some(&1236))
     /// ```
-    #[unstable(feature = "once_cell_get_mut", issue = "121641")]
+    #[unstable(feature = "once_cell_try", issue = "109737")]
     pub fn get_mut_or_try_init<F, E>(&mut self, f: F) -> Result<&mut T, E>
     where
         F: FnOnce() -> Result<T, E>,

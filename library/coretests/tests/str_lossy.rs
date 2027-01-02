@@ -1,3 +1,6 @@
+#![feature(str_internals)]
+#![expect(internal_features)]
+
 #[test]
 fn chunks() {
     macro_rules! assert_chunks {
@@ -74,7 +77,7 @@ fn chunks() {
 #[test]
 fn debug() {
     assert_eq!(
-        "\"Hello\\xC0\\x80 There\\xE6\\x83 Goodbye\\u{10d4ea}\"",
+        "\"Hello\\xc0\\x80 There\\xe6\\x83 Goodbye\\u{10d4ea}\"",
         &format!(
             "{:?}",
             b"Hello\xC0\x80 There\xE6\x83 Goodbye\xf4\x8d\x93\xaa".utf8_chunks().debug(),

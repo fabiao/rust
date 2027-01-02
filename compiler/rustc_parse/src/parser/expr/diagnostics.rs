@@ -1,13 +1,107 @@
-use rustc_ast::util::parser::AssocOp;
-use rustc_ast::{BinOpKind, Expr, ExprKind, token};
+use std::mem;
+
+use rustc_ast::parser::AssocOp;
+use rustc_ast::{BinOpKind, Expr, ExprKind, Path, QSelf, UnOp, token};
 use rustc_ast_pretty::pprust;
 use rustc_errors::{Applicability, Diag, PResult};
-use rustc_span::{Span, Spanned, respan, sym};
+use rustc_span::{ErrorGuaranteed, Ident, ParentlessSpan, Span, Spanned, kw, respan, sym};
 
-use crate::parser::{Parser, SeqSep};
+use crate::parser::{AttrWrapper, Parser, Restrictions, SeqSep, token_descr};
 use crate::{diagnostics, exp};
 
 impl<'a> Parser<'a> {
+    /// Recover from numeric literals with leading plus as found in many C-style languages.
+    pub(super) fn recover_from_leading_plus_on_expr_lit(
+        &mut self,
+        lo: Span,
+    ) -> PResult<'a, Box<Expr>> {
+        let mut err = diagnostics::LeadingPlusNotSupported {
+            span: lo,
+            remove_plus: None,
+            add_parentheses: None,
+        };
+        // A block on the LHS might have been intended to be an expression instead.
+        if let Some((sp, op)) = self
+            .psess
+            .complete_stmt_exprs_before_bin_op_lookalike
+            .borrow()
+            .get(&ParentlessSpan::new(lo))
+        {
+            err.add_parentheses =
+                Some(diagnostics::ExprParenthesesNeeded::surrounding(*sp, op.article(), op.name()));
+        } else {
+            err.remove_plus = Some(lo);
+        }
+
+        self.bump(); // `+`
+        let _ = self.parse_expr_prefix_common(lo).map(|(_, expr)| expr).map_err(|err| err.emit());
+        Err(self.dcx().create_err(err))
+    }
+
+    pub(super) fn is_mistaken_alpha_logic_un_op(&self) -> bool {
+        self.may_recover()
+            && self.token.is_ident_named(sym::not)
+            && self.look_ahead(1, |t: &token::Token| match t.uninterpolate().kind {
+                // These tokens can start an expression after `!`, but
+                // can't continue an expression after an ident
+                token::Ident(name, kind) => token::ident_can_begin_expr(name, t.span, kind),
+                token::Literal(..) | token::Pound => true,
+                _ => t.is_metavar_expr(),
+            })
+    }
+
+    /// Recover from alphabetic logic operator `not` as found in e.g., Python.
+    pub(super) fn recover_from_alpha_logic_un_op(
+        &mut self,
+        lo: Span,
+    ) -> PResult<'a, (Span, ExprKind)> {
+        let negated_token = self.look_ahead(1, |t| *t);
+
+        let sub_diag = if negated_token.is_numeric_lit() {
+            diagnostics::NotAsNegationOperatorSub::SuggestNotBitwise
+        } else if negated_token.is_bool_lit() {
+            diagnostics::NotAsNegationOperatorSub::SuggestNotLogical
+        } else {
+            diagnostics::NotAsNegationOperatorSub::SuggestNotDefault
+        };
+
+        self.dcx().emit_err(diagnostics::NotAsNegationOperator {
+            negated: negated_token.span,
+            negated_desc: token_descr(&negated_token),
+            // Span the `not` plus trailing whitespace to avoid
+            // trailing whitespace after the `!` in our suggestion
+            sub: sub_diag(
+                self.psess.source_map().span_until_non_whitespace(lo.to(negated_token.span)),
+            ),
+        });
+
+        self.parse_expr_unary(lo, UnOp::Not)
+    }
+
+    /// Recover from bitwise negation operator `~` as found in many C-style languages.
+    pub(super) fn recover_from_tilde_bitwise_neg_op(
+        &mut self,
+        lo: Span,
+    ) -> PResult<'a, (Span, ExprKind)> {
+        self.dcx().emit_err(diagnostics::TildeAsUnaryOperator(lo));
+        self.parse_expr_unary(lo, UnOp::Not)
+    }
+
+    /// Recover from arrow operators as found in C like `ptr->field`.
+    pub(super) fn recover_from_c_arrow_op(
+        &mut self,
+        lo: Span,
+        base: &mut Box<Expr>,
+    ) -> Option<PResult<'a, Box<Expr>>> {
+        if self.may_recover() && self.eat_noexpect(&token::RArrow) {
+            let guar =
+                self.dcx().emit_err(diagnostics::ExprRArrowCall { span: self.prev_token.span });
+            let base = mem::replace(base, self.mk_expr_err(base.span, guar));
+            return Some(self.parse_dot_suffix_expr(lo, base));
+        }
+        None
+    }
+
     /// Recover from a binary operator after complete statement expression as in `{ 4 } / 2`.
     pub(super) fn recover_from_bin_op_after_complete_stmt_expr(&self, lhs: &Expr) -> bool {
         use BinOpKind::*;
@@ -26,10 +120,16 @@ impl<'a> Parser<'a> {
             // Instead of letting the stmt/pat parser emit a generic & rather confusing diagnostic,
             // let's emit a more targeted one, and continue parsing the expression.
 
+            let (an, op) = match op {
+                AssocOp::Binary(op) => (op.article(), op.name()),
+                AssocOp::Assign | AssocOp::AssignOp(_) => ("an", "assignment"),
+                AssocOp::Cast => ("a", "cast"),
+                AssocOp::Range(_) => ("a", "range"),
+            };
             self.dcx().emit_err(diagnostics::FoundExprWouldBeStmt {
                 span: self.token.span,
                 token: pprust::token_to_string(&self.token),
-                suggestion: diagnostics::ExprParenthesesNeeded::surrounding(lhs.span),
+                suggestion: diagnostics::ExprParenthesesNeeded::surrounding(lhs.span, an, op),
             });
             return true;
         }
@@ -42,19 +142,19 @@ impl<'a> Parser<'a> {
         // We've left out `BitAnd` because guessing its intent is hard. We can make suggestions
         // based on the assumption that double-refs are rarely intentional, and closures are
         // distinct enough that they don't get mixed up with their return value.
-        if let AssocOp::Binary(Add | And | BitOr | Mul | Or | Sub) = op {
-            let sp = self.psess.source_map().start_point(self.token.span);
+        if let AssocOp::Binary(binop @ (Add | And | BitOr | Mul | Or | Sub)) = op {
+            let sp = ParentlessSpan::new(self.psess.source_map().start_point(self.token.span));
             self.psess
                 .complete_stmt_exprs_before_bin_op_lookalike
                 .borrow_mut()
-                .insert(sp, lhs.span);
+                .insert(sp, (lhs.span, binop));
         }
 
         false
     }
 
     /// Recover from alphabetic logic operators `and` and `or` as found in e.g., Python and PHP.
-    pub(super) fn recover_from_alpha_logic_op(&self) -> Option<Spanned<AssocOp>> {
+    pub(super) fn recover_from_alpha_logic_bin_op(&self) -> Option<Spanned<AssocOp>> {
         if self.may_recover()
             && let Some(ident) = self.token.non_raw_ident()
         {
@@ -146,6 +246,28 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Recover from prefix increment operator `++` as found in many C-style languages.
+    pub(super) fn recover_from_prefix_inc_op(
+        &mut self,
+        attrs: AttrWrapper,
+    ) -> PResult<'a, Box<Expr>> {
+        let starts_stmt = self.prev_token == token::Semi || self.prev_token == token::CloseBrace;
+        let pre_span = self.token.span.to(self.look_ahead(1, |t| t.span));
+        // Eat both `+`s.
+        self.bump();
+        self.bump();
+
+        let operand = self.parse_expr_dot_or_call(attrs)?;
+
+        Err(self.report_inc_dec_op(
+            &operand,
+            starts_stmt,
+            IncOrDec::Inc,
+            UnaryFixity::Pre,
+            pre_span,
+        ))
+    }
+
     /// Recover from postfix increment operator `++` as found in many C-style languages.
     pub(super) fn recover_from_postfix_inc_op(
         &mut self,
@@ -182,7 +304,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Report increment operator `++` & decrement operator `--` as found in many C-style languages.
-    pub(super) fn report_inc_dec_op(
+    fn report_inc_dec_op(
         &mut self,
         base: &Expr,
         starts_stmt: bool,
@@ -336,7 +458,7 @@ impl<'a> Parser<'a> {
                 //        we're not under `Restriction::STMT_EXPR` isn't sufficient by the way since
                 //        we could still be part of a match arm body *and* it would prevent us from
                 //        suggesting a `;` in cases like `let x = y[z, w];`.
-                Err(self.dcx().create_err(crate::diagnostics::MissingSemicolonBeforeArray {
+                Err(self.dcx().create_err(diagnostics::MissingSemicolonBeforeArray {
                     open_delim: open_delim_span,
                     semicolon: prev_span.shrink_to_hi(),
                 }))
@@ -346,6 +468,175 @@ impl<'a> Parser<'a> {
                 err.cancel();
                 Ok(())
             }
+        }
+    }
+
+    /// Recover from `Path { ident: … }` / `Path { ident, … }` in a position that doesn't allow
+    /// struct literals, e.g. `match foo { bar:` or `if foo == Foo { x: 1 } {`.
+    pub(super) fn recover_from_non_shorthand_struct_literal_in_invalid_place(
+        &mut self,
+        qself: &Option<Box<QSelf>>,
+        path: &Path,
+    ) -> Option<PResult<'a, Box<Expr>>> {
+        if !self.is_likely_struct_lit() {
+            return None;
+        }
+
+        let snapshot = self.create_snapshot_for_diagnostic();
+        if let Err(err) = self.expect(exp!(OpenBrace)) {
+            return Some(Err(err));
+        }
+        match self.parse_expr_struct(qself.clone(), path.clone(), false) {
+            Ok(expr) => {
+                // This is a struct literal, but we don't accept them here.
+                self.dcx().emit_err(diagnostics::StructLiteralNotAllowedHere {
+                    span: expr.span,
+                    sub: diagnostics::StructLiteralNotAllowedHereSugg {
+                        left: path.span.shrink_to_lo(),
+                        right: expr.span.shrink_to_hi(),
+                    },
+                });
+                Some(Ok(expr))
+            }
+            Err(err) => {
+                // We couldn't parse a valid struct, rollback and let the parser emit an error
+                // elsewhere.
+                err.cancel();
+                self.restore_snapshot(snapshot);
+                None
+            }
+        }
+    }
+
+    pub(super) fn maybe_recover_bad_struct_literal_path(
+        &mut self,
+        is_underscore_entry_point: bool,
+    ) -> PResult<'a, Option<Box<Expr>>> {
+        if self.may_recover()
+            && self.check_noexpect(&token::OpenBrace)
+            && (!self.restrictions.contains(Restrictions::NO_STRUCT_LITERAL)
+                && self.is_likely_struct_lit())
+        {
+            let span = if is_underscore_entry_point {
+                self.prev_token.span
+            } else {
+                self.token.span.shrink_to_lo()
+            };
+
+            self.bump(); // {
+            let expr = self.parse_expr_struct(
+                None,
+                Path::from_ident(Ident::new(kw::Underscore, span)),
+                false,
+            )?;
+
+            let guar = if is_underscore_entry_point {
+                self.dcx().emit_err(diagnostics::StructLiteralPlaceholderPath { span })
+            } else {
+                self.dcx().emit_err(diagnostics::StructLiteralWithoutPathLate {
+                    span: expr.span,
+                    suggestion_span: expr.span.shrink_to_lo(),
+                })
+            };
+
+            Ok(Some(self.mk_expr_err(expr.span, guar)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn is_likely_struct_lit(&self) -> bool {
+        // `{ ident, ` and `{ ident: ` cannot start a block.
+        self.look_ahead(1, |t| t.is_ident())
+            && self.look_ahead(2, |t| t == &token::Comma || t == &token::Colon)
+    }
+
+    pub(super) fn deny_named_args(&self, args: &[Argument]) -> Option<ErrorGuaranteed> {
+        let named_args: Vec<_> = args
+            .iter()
+            .filter_map(|arg| match arg {
+                Argument::Named(ident, arg) => Some(ident.span.to(arg.span)),
+                _ => None,
+            })
+            .collect();
+        if named_args.is_empty() {
+            return None;
+        }
+        Some(
+            self.dcx().emit_err(diagnostics::NamedArguments {
+                span: named_args.into(),
+                sugg: diagnostics::NamedArgumentRemoval {
+                    spans: args
+                        .iter()
+                        .filter_map(|arg| match arg {
+                            Argument::Named(ident, arg) => Some(ident.span.until(arg.span)),
+                            _ => None,
+                        })
+                        .collect(),
+                },
+            }),
+        )
+    }
+
+    pub(super) fn deny_named_args_in_fn_call(
+        &self,
+        args: &[Argument],
+        fun: &Expr,
+        lo: Span,
+        open_paren: Span,
+    ) -> Option<ErrorGuaranteed> {
+        let close_paren = self.prev_token.span;
+        let span = lo.to(self.prev_token.span);
+        let named_args: Vec<_> = args
+            .iter()
+            .filter_map(|arg| match arg {
+                Argument::Named(ident, arg) => Some(ident.span.to(arg.span)),
+                _ => None,
+            })
+            .collect();
+        if named_args.is_empty() {
+            return None;
+        }
+        let struct_spans: Vec<Span> = args
+            .iter()
+            .filter_map(|arg| match arg {
+                Argument::Named(ident, arg) => Some(ident.span.to(arg.span)),
+                Argument::Positional(arg)
+                    if let ExprKind::Path(None, path) = &arg.kind
+                        && path.segments.len() == 1 =>
+                {
+                    Some(arg.span)
+                }
+                _ => None,
+            })
+            .collect();
+        if struct_spans.len() == args.len()
+            && let ExprKind::Path(None, path) = &fun.kind
+        {
+            let name =
+                path.segments.iter().map(|s| s.ident.to_string()).collect::<Vec<_>>().join("::");
+            Some(
+                self.dcx().emit_err(diagnostics::ParenthesesWithStructFields {
+                    span,
+                    braces_for_struct: diagnostics::BracesForStructLiteral {
+                        first: open_paren,
+                        second: close_paren,
+                        r#type: name.clone(),
+                    },
+                    no_fields_for_fn: diagnostics::NoFieldsForFnCall {
+                        r#type: name,
+                        fields: args
+                            .iter()
+                            .filter_map(|arg| match arg {
+                                Argument::Named(ident, arg) => Some(ident.span.until(arg.span)),
+                                _ => None,
+                            })
+                            .collect(),
+                    },
+                }),
+            )
+        } else {
+            self.deny_named_args(args)
         }
     }
 }
@@ -387,4 +678,10 @@ pub(super) enum IncOrDec {
 pub(super) enum UnaryFixity {
     Pre,
     Post,
+}
+
+/// Function and method call argument expression, accounting for *unsupported* named parameters.
+pub(super) enum Argument {
+    Positional(Box<Expr>),
+    Named(Ident, Box<Expr>),
 }

@@ -2,9 +2,11 @@
 // Alignment of 128 bit types is not currently handled, this will
 // need to be fixed when PowerPC vector support is added.
 
-use rustc_abi::{FieldsShape, HasDataLayout, Integer, Numeric, TyAbiInterface, TyAndLayout};
+use rustc_abi::{
+    CanonAbi, FieldsShape, HasDataLayout, Integer, Numeric, TyAbiInterface, TyAndLayout,
+};
 
-use crate::callconv::{Align, ArgAbi, CastTarget, FnAbi, Reg, RegKind, Uniform};
+use crate::callconv::{Align, ArgAbi, CastTarget, ComputeCallConv, Reg, RegKind, Uniform};
 use crate::spec::{HasTargetSpec, LlvmAbi, Os};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -93,10 +95,6 @@ where
     Ty: TyAbiInterface<'a, C> + Copy,
     C: HasDataLayout,
 {
-    if arg.is_ignore() || !arg.layout.is_sized() {
-        // Not touching this...
-        return;
-    }
     if !is_ret && arg.layout.pass_indirectly_in_non_rustic_abis(cx) {
         arg.make_indirect();
         return;
@@ -122,7 +120,7 @@ where
     // The incoming parameter is represented as a pointer in the IR,
     // the alignment is associated with the size of the register. (align 8 for 64bit)
     if !is_ret && abi == AIX {
-        arg.pass_by_stack_offset(Some(Align::from_bytes(8).unwrap()));
+        arg.pass_by_stack_offset(Some(Align::EIGHT));
         return;
     }
 
@@ -157,23 +155,32 @@ where
     };
 }
 
-pub(crate) fn compute_abi_info<'a, Ty, C>(cx: &C, fn_abi: &mut FnAbi<'a, Ty>)
+pub(crate) struct PowerPC64CallConv {
+    abi: ABI,
+}
+
+impl<'a, Ty, C> ComputeCallConv<'a, Ty, C> for PowerPC64CallConv
 where
     Ty: TyAbiInterface<'a, C> + Copy,
     C: HasDataLayout + HasTargetSpec,
 {
-    let abi = match cx.target_spec().options.llvm_abiname {
-        LlvmAbi::ElfV1 => ELFv1,
-        LlvmAbi::ElfV2 => ELFv2,
-        LlvmAbi::Unspecified if cx.target_spec().os == Os::Aix => AIX,
-        // Target::check_consistency enforces that every target except AIX
-        // sets llvm_abiname to either ElfV1 or ElfV2
-        _ => unreachable!(),
-    };
+    fn new(cx: &C, _conv: CanonAbi, _c_variadic: bool) -> Self {
+        let abi = match cx.target_spec().options.llvm_abiname {
+            LlvmAbi::ElfV1 => ELFv1,
+            LlvmAbi::ElfV2 => ELFv2,
+            LlvmAbi::Unspecified if cx.target_spec().os == Os::Aix => AIX,
+            // Target::check_consistency enforces that every target except AIX
+            // sets llvm_abiname to either ElfV1 or ElfV2
+            _ => unreachable!(),
+        };
+        Self { abi }
+    }
 
-    classify(cx, &mut fn_abi.ret, abi, true);
+    fn compute_ret_abi(&mut self, cx: &C, ret: &mut ArgAbi<'a, Ty>) {
+        classify(cx, ret, self.abi, true);
+    }
 
-    for arg in fn_abi.args.iter_mut() {
-        classify(cx, arg, abi, false);
+    fn compute_arg_abi(&mut self, cx: &C, arg: &mut ArgAbi<'a, Ty>, _is_vararg: bool) {
+        classify(cx, arg, self.abi, false);
     }
 }

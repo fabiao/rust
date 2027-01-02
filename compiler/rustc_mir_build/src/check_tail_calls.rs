@@ -91,7 +91,7 @@ impl<'tcx> TailCallCkVisitor<'_, 'tcx> {
             self.report_op(ty, args, fn_span, expr);
         }
 
-        if let &ty::FnDef(did, args) = ty.kind() {
+        if let ty::FnDef(did, args) = ty.kind() {
             let args = args.no_bound_vars().unwrap();
             // Closures in thir look something akin to
             // `for<'a> extern "rust-call" fn(&'a [closure@...], ()) -> <[closure@...] as FnOnce<()>>::Output {<[closure@...] as Fn<()>>::call}`
@@ -187,7 +187,7 @@ impl<'tcx> TailCallCkVisitor<'_, 'tcx> {
         }
 
         if callee_sig.c_variadic() {
-            self.report_c_variadic_callee(expr.span);
+            self.report_c_variadic_callee(expr.span, ty);
         }
 
         for &arg_ty in callee_sig.inputs() {
@@ -215,7 +215,7 @@ impl<'tcx> TailCallCkVisitor<'_, 'tcx> {
             .dcx()
             .struct_span_err(value.span, "`become` does not support operators")
             .with_note("using `become` on a builtin operator is not useful")
-            .with_span_suggestion(
+            .with_span_suggestion_verbose(
                 value.span.until(expr.span),
                 "try using `return` instead",
                 "return ",
@@ -229,7 +229,7 @@ impl<'tcx> TailCallCkVisitor<'_, 'tcx> {
         let mut err =
             self.tcx.dcx().struct_span_err(fn_span, "`become` does not support operators");
 
-        if let &ty::FnDef(did, _substs) = fun_ty.kind()
+        if let ty::FnDef(did, _substs) = fun_ty.kind()
             && let parent = self.tcx.parent(did)
             && matches!(self.tcx.def_kind(parent), DefKind::Trait)
             && let Some(method) = op_trait_as_method_name(self.tcx, parent)
@@ -274,7 +274,7 @@ impl<'tcx> TailCallCkVisitor<'_, 'tcx> {
             .dcx()
             .struct_span_err(value.span, "`become` requires a function call")
             .with_span_note(value.span, "not a function call")
-            .with_span_suggestion(
+            .with_span_suggestion_verbose(
                 value.span.until(expr.span),
                 "try using `return` instead",
                 "return ",
@@ -403,25 +403,28 @@ impl<'tcx> TailCallCkVisitor<'_, 'tcx> {
     }
 
     fn report_c_variadic_caller(&mut self, sp: Span) {
+        let variadic_span =
+            self.tcx.hir_body_owned_by(self.caller_def_id).params.last().unwrap().ty_span;
         let guar = self
             .tcx
             .dcx()
-            // FIXME(explicit_tail_calls): highlight the `...`
             .struct_span_err(sp, "tail-calls are not allowed in c-variadic functions")
+            .with_span_label(variadic_span, "variadic parameter declared here")
             .emit_err();
 
         self.found_errors = Err(guar);
     }
 
-    fn report_c_variadic_callee(&mut self, sp: Span) {
-        let guar = self
-            .tcx
-            .dcx()
-            // FIXME(explicit_tail_calls): highlight the function or something...
-            .struct_span_err(sp, "c-variadic functions can't be tail-called")
-            .emit_err();
+    fn report_c_variadic_callee(&mut self, sp: Span, ty: Ty<'_>) {
+        let mut err =
+            self.tcx.dcx().struct_span_err(sp, "c-variadic functions can't be tail-called");
 
-        self.found_errors = Err(guar);
+        if let ty::FnDef(id, _) = ty.kind() {
+            let span = self.tcx.def_span(id);
+            err.span_note(span, "signature of the c-variadic function");
+        }
+
+        self.found_errors = Err(err.emit_err());
     }
 
     fn report_unsized_argument(&mut self, sp: Span, arg_ty: Ty<'tcx>) {

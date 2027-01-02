@@ -59,8 +59,10 @@ This API is completely unstable and subject to change.
 #![feature(default_field_values)]
 #![feature(gen_blocks)]
 #![feature(iter_intersperse)]
+#![feature(register_tool)]
 #![feature(slice_partition_dedup)]
 #![feature(try_blocks)]
+#![register_tool(lint)]
 // tidy-alphabetical-end
 
 // These are used by Clippy.
@@ -173,7 +175,7 @@ pub fn check_crate(tcx: TyCtxt<'_>) {
                 //                             seems to be fine for now. Revisit this!
                 let instance = ty::Instance::new_raw(item_def_id.into(), ty::GenericArgs::empty());
                 let cid = GlobalId { instance, promoted: None };
-                let typing_env = ty::TypingEnv::fully_monomorphized();
+                let typing_env = ty::TypingEnv::fully_monomorphized_no_rigid_aliases();
                 tcx.ensure_ok().eval_to_const_value_raw(typing_env.as_query_input(cid));
             }
             _ => (),

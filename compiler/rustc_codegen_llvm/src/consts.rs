@@ -208,7 +208,7 @@ fn check_and_apply_linkage<'ll, 'tcx>(
                 && cx.tcx.is_lang_item(struct_def.did(), LangItem::Option)
                 && let ty::FnPtr(sig, header) = args.type_at(0).kind()
             {
-                let fn_sig = sig.with(*header);
+                let fn_sig = sig.with(header);
                 let fn_abi = cx.fn_abi_of_fn_ptr(fn_sig, ty::List::empty());
                 // Decide if the initializer needs to be signed
                 if cx.sess().pointer_authentication_functions().is_some()
@@ -571,16 +571,29 @@ impl<'ll> CodegenCx<'ll, '_> {
         base::set_link_section(g, attrs);
         base::set_variable_sanitizer_attrs(g, attrs);
 
-        if let Some(ignorelist) = &self.sanitizer_ignorelist {
+        let sanitizers = self.tcx.sess.sanitizers();
+        if let Some(ignorelist) = &self.sanitizer_ignorelist
+            && sanitizers.intersects(
+                // Skip this block if there is no sanitizer that sets global attributes.
+                rustc_target::spec::SanitizerSet::ADDRESS
+                    | rustc_target::spec::SanitizerSet::KERNELADDRESS
+                    | rustc_target::spec::SanitizerSet::HWADDRESS
+                    | rustc_target::spec::SanitizerSet::KERNELHWADDRESS,
+            )
+        {
             let instance = ty::Instance::mono(self.tcx, def_id);
             let sym_name = self.tcx.symbol_name(instance).name;
             let span = self.tcx.def_span(def_id);
             let source_map = self.tcx.sess.source_map();
             let filename =
                 source_map.span_to_filename(span).prefer_local_unconditionally().to_string();
-            let ty_name = rustc_middle::ty::print::with_no_trimmed_paths!(
-                self.tcx.type_of(def_id).skip_binder().to_string()
-            );
+            let is_nested =
+                matches!(self.tcx.def_kind(def_id), DefKind::Static { nested: true, .. });
+            let ty_name = (!is_nested).then(|| {
+                rustc_middle::ty::print::with_no_trimmed_paths!(
+                    self.tcx.type_of(def_id).skip_binder().to_string()
+                )
+            });
             let mainfile = self
                 .tcx
                 .sess
@@ -608,11 +621,12 @@ impl<'ll> CodegenCx<'ll, '_> {
                 if !mainfile.is_empty() {
                     update(c"mainfile", &mainfile);
                 }
-                update(c"type", &ty_name);
+                if let Some(ref ty_name) = ty_name {
+                    update(c"type", ty_name);
+                }
                 (no_san, san)
             };
 
-            let sanitizers = self.tcx.sess.sanitizers();
             let (address_nosan, address_san) = global_blame(c"address");
             let (kaddress_nosan, kaddress_san) = global_blame(c"kernel-address");
             let (hwaddress_nosan, hwaddress_san) = global_blame(c"hwaddress");
@@ -646,45 +660,66 @@ impl<'ll> CodegenCx<'ll, '_> {
             }
         }
 
-        if attrs.flags.contains(CodegenFnAttrFlags::USED_COMPILER) {
-            // `USED` and `USED_LINKER` can't be used together.
-            assert!(!attrs.flags.contains(CodegenFnAttrFlags::USED_LINKER));
+        self.apply_used_attribute(g, attrs);
+    }
 
-            // The semantics of #[used] in Rust only require the symbol to make it into the
-            // object file. It is explicitly allowed for the linker to strip the symbol if it
-            // is dead, which means we are allowed to use `llvm.compiler.used` instead of
-            // `llvm.used` here.
-            //
-            // Additionally, https://reviews.llvm.org/D97448 in LLVM 13 started emitting unique
-            // sections with SHF_GNU_RETAIN flag for llvm.used symbols, which may trigger bugs
-            // in the handling of `.init_array` (the static constructor list) in versions of
-            // the gold linker (prior to the one released with binutils 2.36).
-            //
-            // That said, we only ever emit these when `#[used(compiler)]` is explicitly
-            // requested. This is to avoid similar breakage on other targets, in particular
-            // MachO targets have *their* static constructor lists broken if `llvm.compiler.used`
-            // is emitted rather than `llvm.used`. However, that check happens when assigning
-            // the `CodegenFnAttrFlags` in the `codegen_fn_attrs` query, so we don't need to
-            // take care of it here.
-            self.add_compiler_used_global(g);
+    fn codegen_const_item(&mut self, def_id: DefId) {
+        let Ok(val) = self.tcx.const_eval_poly(def_id) else {
+            return;
+        };
+
+        let const_ty = self.tcx.type_of(def_id).instantiate_identity().skip_normalization();
+        let layout = self.layout_of(const_ty);
+
+        let Some(bits) = val.try_to_bits(layout.size) else {
+            // Currently we only support integer scalars and pointers without provenance
+            return;
+        };
+        if layout.size > Size::from_bits(64) {
+            // Currently we don't support integers larger than 64 bits
+            return;
         }
-        if attrs.flags.contains(CodegenFnAttrFlags::USED_LINKER) {
-            // `USED` and `USED_LINKER` can't be used together.
-            assert!(!attrs.flags.contains(CodegenFnAttrFlags::USED_COMPILER));
 
-            self.add_used_global(g);
+        if let Ok(bits) = u64::try_from(bits) {
+            debuginfo::build_const_var_di_node(self, def_id, bits);
+        } else {
+            bug!()
         }
     }
 
-    /// Add a global value to a list to be stored in the `llvm.used` variable, an array of ptr.
-    pub(crate) fn add_used_global(&mut self, global: Value<'ll>) {
+    /// Ensure this global value is not elided by the linker even if it appears unused.
+    ///
+    /// This corresponds to `#[used(linker)]`.
+    ///
+    /// The global will be added to the `llvm.used` array.
+    pub(crate) fn mark_linker_used_global(&mut self, global: Value<'ll>) {
         self.used_statics.push(global);
     }
 
-    /// Add a global value to a list to be stored in the `llvm.compiler.used` variable,
-    /// an array of ptr.
-    pub(crate) fn add_compiler_used_global(&self, global: Value<'ll>) {
+    /// Ensure this global value is not elided by the compiler even if it appears unused.
+    ///
+    /// This corresponds to `#[used(compiler)]`.
+    ///
+    /// The global will be added to the `llvm.compiler.used` array.
+    pub(crate) fn mark_compiler_used_global(&self, global: Value<'ll>) {
         self.compiler_used_statics.borrow_mut().push(global);
+    }
+
+    /// Apply the `#[used(...)]` attribute from the codegen attributes to the global.
+    fn apply_used_attribute(&mut self, global: Value<'ll>, attrs: &CodegenFnAttrs) {
+        if attrs.flags.contains(CodegenFnAttrFlags::USED_LINKER) {
+            // `USED_COMPILER` and `USED_LINKER` can't be used together.
+            assert!(!attrs.flags.contains(CodegenFnAttrFlags::USED_COMPILER));
+
+            self.mark_linker_used_global(global);
+        }
+
+        if attrs.flags.contains(CodegenFnAttrFlags::USED_COMPILER) {
+            // `USED_COMPILER` and `USED_LINKER` can't be used together.
+            assert!(!attrs.flags.contains(CodegenFnAttrFlags::USED_LINKER));
+
+            self.mark_compiler_used_global(global);
+        }
     }
 
     // We do our best here to match what Clang does when compiling Objective-C natively.
@@ -705,7 +740,7 @@ impl<'ll> CodegenCx<'ll, '_> {
         llvm::set_section(g, c"__TEXT,__cstring,cstring_literals");
         llvm::LLVMSetGlobalConstant(g, llvm::TRUE);
         llvm::LLVMSetUnnamedAddress(g, llvm::UnnamedAddr::Global);
-        self.add_compiler_used_global(g);
+        self.mark_compiler_used_global(g);
 
         g
     }
@@ -758,7 +793,7 @@ impl<'ll> CodegenCx<'ll, '_> {
                 llvm::set_initializer(g, llval);
                 llvm::set_linkage(g, llvm::Linkage::PrivateLinkage);
                 llvm::set_section(g, c"__OBJC,__cls_refs,literal_pointers,no_dead_strip");
-                self.add_compiler_used_global(g);
+                self.mark_compiler_used_global(g);
                 g
             }
             2 => {
@@ -778,7 +813,7 @@ impl<'ll> CodegenCx<'ll, '_> {
                 llvm::set_initializer(g, llval);
                 llvm::set_linkage(g, llvm::Linkage::InternalLinkage);
                 llvm::set_section(g, c"__DATA,__objc_classrefs,regular,no_dead_strip");
-                self.add_compiler_used_global(g);
+                self.mark_compiler_used_global(g);
                 g
             }
             _ => unreachable!(),
@@ -825,7 +860,7 @@ impl<'ll> CodegenCx<'ll, '_> {
         );
         llvm::LLVMSetGlobalConstant(methname_g, llvm::TRUE);
         llvm::LLVMSetUnnamedAddress(methname_g, llvm::UnnamedAddr::Global);
-        self.add_compiler_used_global(methname_g);
+        self.mark_compiler_used_global(methname_g);
 
         // See Clang's `CGObjCMac::EmitSelectorAddr`:
         // https://github.com/llvm/llvm-project/blob/llvmorg-20.1.8/clang/lib/CodeGen/CGObjCMac.cpp#L5243
@@ -856,7 +891,7 @@ impl<'ll> CodegenCx<'ll, '_> {
                 _ => unreachable!(),
             },
         );
-        self.add_compiler_used_global(selref_g);
+        self.mark_compiler_used_global(selref_g);
 
         selrefs.insert(methname, selref_g);
         selref_g
@@ -897,7 +932,7 @@ impl<'ll> CodegenCx<'ll, '_> {
         llvm::set_linkage(g, llvm::Linkage::PrivateLinkage);
         llvm::set_section(g, c"__OBJC,__module_info,regular,no_dead_strip");
 
-        self.add_compiler_used_global(g);
+        self.mark_compiler_used_global(g);
     }
 }
 
@@ -919,5 +954,9 @@ impl<'ll> StaticCodegenMethods for CodegenCx<'ll, '_> {
 
     fn codegen_static(&mut self, def_id: DefId) {
         self.codegen_static_item(def_id)
+    }
+
+    fn codegen_const(&mut self, def_id: DefId) {
+        self.codegen_const_item(def_id)
     }
 }

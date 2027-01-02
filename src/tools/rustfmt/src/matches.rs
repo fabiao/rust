@@ -10,8 +10,8 @@ use crate::comment::{FindUncommented, combine_strs_with_missing_comments, rewrit
 use crate::config::lists::*;
 use crate::config::{Config, ControlBraceStyle, IndentStyle, MatchArmLeadingPipe, StyleEdition};
 use crate::expr::{
-    ExprType, RhsTactics, format_expr, is_empty_block, is_simple_block, is_unsafe_block,
-    prefer_next_line, rewrite_cond,
+    ExprType, RhsTactics, format_expr, is_empty_block, is_simple_block, prefer_next_line,
+    rewrite_cond,
 };
 use crate::lists::{ListFormatting, itemize_list, write_list};
 use crate::rewrite::{Rewrite, RewriteContext, RewriteError, RewriteErrorExt, RewriteResult};
@@ -346,7 +346,7 @@ fn block_can_be_flattened<'a>(
     match expr.kind {
         ast::ExprKind::Block(ref block, label)
             if label.is_none()
-                && !is_unsafe_block(block)
+                && !block.is_unsafe()
                 && !context.inside_macro()
                 && is_simple_block(context, block, Some(&expr.attrs))
                 && !stmt_is_expr_mac(&block.stmts[0]) =>
@@ -473,7 +473,10 @@ pub(crate) fn rewrite_match_body(
         let indent_str = shape.indent.to_string_with_newline(context.config);
         let (body_prefix, body_suffix) =
             if context.config.match_arm_blocks() && !context.inside_macro() {
-                let comma = if context.config.match_block_trailing_comma() {
+                let comma_never = context.config.trailing_comma() == SeparatorTactic::Never;
+                let comma = if is_last && comma_never {
+                    ""
+                } else if context.config.match_block_trailing_comma() {
                     ","
                 } else {
                     ""

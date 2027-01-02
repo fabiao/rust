@@ -243,14 +243,14 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
         }
 
         // Check if we are attempting to call a closure after it has been invoked.
-        let terminator = self.body[location.block].terminator();
+        let terminator = &self.body[location.block].terminator;
         debug!("add_moved_or_invoked_closure_note: terminator={:?}", terminator);
         if let TerminatorKind::Call {
             func: Operand::Constant(ConstOperand { const_, .. }),
             args,
             ..
         } = &terminator.kind
-            && let ty::FnDef(id, _) = *const_.ty().kind()
+            && let ty::FnDef(id, _) = const_.ty().kind()
         {
             debug!("add_moved_or_invoked_closure_note: id={:?}", id);
             if self.infcx.tcx.is_lang_item(self.infcx.tcx.parent(id), LangItem::FnOnce) {
@@ -381,11 +381,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                         }
                     }
                 }
-                ProjectionElem::PhantomDeref => (),
                 ProjectionElem::Downcast(..) if opt.including_downcast => return None,
-                ProjectionElem::Downcast(..) => (),
-                ProjectionElem::OpaqueCast(..) => (),
-                ProjectionElem::UnwrapUnsafeBinder(_) => (),
                 ProjectionElem::Field(field, _ty) => {
                     // FIXME(project-rfc_2229#36): print capture precisely here.
                     if let Some(field) = self.is_upvar_field_projection(PlaceRef {
@@ -418,6 +414,39 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                     // then use another while the borrow is held, don't output indices details
                     // to avoid confusing the end-user
                     buf.push_str("[..]");
+                }
+
+                ProjectionElem::PhantomDeref
+                | ProjectionElem::Downcast(..)
+                | ProjectionElem::OpaqueCast(..)
+                | ProjectionElem::UnwrapUnsafeBinder(_)
+                | ProjectionElem::Wrap(_) => (),
+
+                ProjectionElem::View(fields) => {
+                    buf.push_str(".{");
+                    if !fields.is_empty() {
+                        buf.push(' ');
+                    }
+                    let mut first = true;
+                    let extract_field_name = |field| {
+                        self.describe_field(
+                            PlaceRef { local, projection: place.projection.split_at(index).0 },
+                            field,
+                            IncludingTupleField(opt.including_tuple_field),
+                        )
+                    };
+                    for field in fields.iter().filter_map(extract_field_name) {
+                        if first {
+                            first = false;
+                        } else {
+                            buf.push_str(", ");
+                        }
+                        buf.push_str(&field);
+                    }
+                    if !fields.is_empty() {
+                        buf.push(' ');
+                    }
+                    buf.push('}');
                 }
             }
         }
@@ -457,7 +486,8 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                 ProjectionElem::Deref
                 | ProjectionElem::Index(..)
                 | ProjectionElem::ConstantIndex { .. }
-                | ProjectionElem::Subslice { .. } => {
+                | ProjectionElem::Subslice { .. }
+                | ProjectionElem::Wrap(_) => {
                     PlaceRef { local, projection: proj_base }.ty(self.body, self.infcx.tcx)
                 }
                 ProjectionElem::Downcast(..) => place.ty(self.body, self.infcx.tcx),
@@ -466,6 +496,9 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                 }
                 ProjectionElem::Field(_, field_type) => PlaceTy::from_ty(*field_type),
                 ProjectionElem::PhantomDeref => unreachable!("not a field"),
+
+                // FIXME(scrabsha):
+                ProjectionElem::View(_) => unimplemented!(),
             },
         };
         self.describe_field_from_ty(
@@ -488,8 +521,8 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
             // If the type is a box, the field is described from the boxed type
             self.describe_field_from_ty(boxed_ty, field, variant_index, including_tuple_field)
         } else {
-            match *ty.kind() {
-                ty::Adt(def, _) => {
+            match ty.kind() {
+                ty::Adt(def, _) | ty::View(def, _, _) => {
                     let variant = if let Some(idx) = variant_index {
                         assert!(def.is_enum());
                         def.variant(idx)
@@ -556,7 +589,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                     );
                     if !is_terminator {
                         continue;
-                    } else if let Some(Terminator {
+                    } else if let Terminator {
                         kind:
                             TerminatorKind::Call {
                                 func,
@@ -564,7 +597,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                                 ..
                             },
                         ..
-                    }) = &bbd.terminator
+                    } = &bbd.terminator
                     {
                         if let Some(source) =
                             BorrowedContentSource::from_call(func.ty(self.body, tcx), tcx)
@@ -960,7 +993,7 @@ impl<'tcx> BorrowedContentSource<'tcx> {
     }
 
     fn from_call(func: Ty<'tcx>, tcx: TyCtxt<'tcx>) -> Option<Self> {
-        match *func.kind() {
+        match func.kind() {
             ty::FnDef(def_id, args) => {
                 let trait_id = tcx.trait_of_assoc(def_id)?;
 
@@ -1071,9 +1104,8 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
 
         debug!("move_spans: target_temp = {:?}", target_temp);
 
-        if let Some(Terminator {
-            kind: TerminatorKind::Call { fn_span, call_source, .. }, ..
-        }) = &self.body[location.block].terminator
+        if let Terminator { kind: TerminatorKind::Call { fn_span, call_source, .. }, .. } =
+            &self.body[location.block].terminator
         {
             let Some((method_did, method_args)) =
                 find_self_call(self.infcx.tcx, self.body, target_temp, location.block)
@@ -1125,7 +1157,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
         // drop and replace might have moved the assignment to the next block
         let maybe_additional_statement =
             if let TerminatorKind::Drop { target: drop_target, .. } =
-                self.body[location.block].terminator().kind
+                self.body[location.block].terminator.kind
             {
                 self.body[drop_target].statements.first()
             } else {
@@ -1265,7 +1297,7 @@ impl<'tcx> MirBorrowckCtxt<'_, '_, 'tcx> {
                     // LL | blk();
                     //    | ----- this value implements `FnOnce`, which causes it to be moved when called
                     // ```
-                    if let ty::Param(param_ty) = *self_ty.kind()
+                    if let ty::Param(param_ty) = self_ty.kind()
                         && let generics = self.infcx.tcx.generics_of(self.mir_def_id())
                         && let param = generics.type_param(param_ty, self.infcx.tcx)
                         && let Some(hir_generics) = self.infcx.tcx.hir_get_generics(

@@ -30,7 +30,8 @@ pub(crate) fn check_refining_return_position_impl_trait_in_trait<'tcx>(
     }
 
     // unreachable traits don't have any library guarantees, there's no need to do this check.
-    let is_internal = trait_m
+    let is_internal = || {
+        trait_m
         .container_id(tcx)
         .as_local()
         .is_some_and(|trait_def_id| !tcx.effective_visibilities(()).is_reachable(trait_def_id))
@@ -42,7 +43,8 @@ pub(crate) fn check_refining_return_position_impl_trait_in_trait<'tcx>(
                 return !self_visibility.is_public();
             }
             false
-        });
+        })
+    };
 
     let impl_def_id = impl_m.container_id(tcx);
     let impl_m_args = ty::GenericArgs::identity_for_item(tcx, impl_m.def_id);
@@ -92,7 +94,7 @@ pub(crate) fn check_refining_return_position_impl_trait_in_trait<'tcx>(
             hidden_tys[&trait_projection.kind].instantiate(tcx, impl_opaque_args).skip_norm_wip();
 
         // If the hidden type is not an opaque, then we have "refined" the trait signature.
-        let impl_opaque = if let ty::Alias(_, alias) = *hidden_ty.kind()
+        let impl_opaque = if let ty::Alias(_, alias) = hidden_ty.kind()
             && let Some(impl_opaque) = alias.try_to_opaque()
         {
             impl_opaque
@@ -104,7 +106,7 @@ pub(crate) fn check_refining_return_position_impl_trait_in_trait<'tcx>(
                 trait_m.def_id,
                 impl_m.def_id,
                 None,
-                is_internal,
+                is_internal(),
             );
             return;
         };
@@ -125,7 +127,7 @@ pub(crate) fn check_refining_return_position_impl_trait_in_trait<'tcx>(
                 trait_m.def_id,
                 impl_m.def_id,
                 None,
-                is_internal,
+                is_internal(),
             );
             return;
         }
@@ -230,7 +232,7 @@ pub(crate) fn check_refining_return_position_impl_trait_in_trait<'tcx>(
                 trait_m.def_id,
                 impl_m.def_id,
                 Some(span),
-                is_internal,
+                is_internal(),
             );
             return;
         }
@@ -264,7 +266,7 @@ pub(crate) fn check_refining_return_position_impl_trait_in_trait<'tcx>(
                 tcx,
                 impl_opaque.kind.expect_local(),
                 trait_captures,
-                is_internal,
+                is_internal(),
             );
         }
     }
@@ -282,7 +284,7 @@ impl<'tcx> TypeVisitor<TyCtxt<'tcx>> for ImplTraitInTraitCollector<'tcx> {
     type Result = ControlFlow<()>;
 
     fn visit_ty(&mut self, ty: Ty<'tcx>) -> Self::Result {
-        if let ty::Alias(_, alias) = *ty.kind()
+        if let ty::Alias(_, alias) = ty.kind()
             && let Some(proj) = alias.try_to_projection()
             && self.tcx.is_impl_trait_in_trait(proj.kind)
         {
@@ -350,7 +352,7 @@ fn report_mismatched_rpitit_signature<'tcx>(
     let mut maybe_use_bounds_for_impl = None;
 
     if tcx.asyncness(impl_m_def_id).is_async() && tcx.asyncness(trait_m_def_id).is_async() {
-        let &ty::Alias(
+        let ty::Alias(
             _,
             ty::AliasTy { kind: ty::Projection { def_id: future_ty_def_id }, args, .. },
         ) = return_ty.kind()
@@ -419,7 +421,7 @@ fn report_mismatched_rpitit_signature<'tcx>(
 }
 
 fn type_visibility<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<ty::Visibility<ModId>> {
-    match *ty.kind() {
+    match ty.kind() {
         ty::Ref(_, ty, _) => type_visibility(tcx, ty),
         ty::Adt(def, args) => {
             if def.is_fundamental() {
@@ -472,7 +474,7 @@ impl<'tcx> TypeFolder<TyCtxt<'tcx>> for FullyAnonymize<'tcx> {
         if !t.has_bound_vars() {
             return t;
         }
-        if let ty::Bound(ty::BoundVarIndexKind::Bound(debruijn), bound_ty) = *t.kind() {
+        if let ty::Bound(ty::BoundVarIndexKind::Bound(debruijn), bound_ty) = t.kind() {
             let bound_ty = ty::BoundTy { var: bound_ty.var, kind: ty::BoundTyKind::Anon };
             Ty::new_bound(self.tcx, debruijn, bound_ty)
         } else {
@@ -531,7 +533,7 @@ fn rpitit_use_bounds_for_impl<'tcx>(
     trait_m_def_id: DefId,
     trait_return_ty: Ty<'tcx>,
 ) -> Option<String> {
-    let ty::Alias(_, alias) = *trait_return_ty.kind() else {
+    let ty::Alias(_, alias) = trait_return_ty.kind() else {
         return None;
     };
     let projection = alias.try_to_projection()?;

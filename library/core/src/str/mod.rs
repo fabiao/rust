@@ -148,7 +148,7 @@ impl str {
     #[stable(feature = "rust1", since = "1.0.0")]
     #[rustc_const_stable(feature = "const_str_len", since = "1.39.0")]
     #[rustc_diagnostic_item = "str_len"]
-    #[rustc_no_implicit_autorefs]
+    #[lint::no_implicit_autorefs]
     #[must_use]
     #[inline]
     #[allow(clippy::needless_as_bytes)]
@@ -169,7 +169,7 @@ impl str {
     /// ```
     #[stable(feature = "rust1", since = "1.0.0")]
     #[rustc_const_stable(feature = "const_str_is_empty", since = "1.39.0")]
-    #[rustc_no_implicit_autorefs]
+    #[lint::no_implicit_autorefs]
     #[must_use]
     #[inline]
     pub const fn is_empty(&self) -> bool {
@@ -3041,7 +3041,7 @@ impl str {
     #[inline]
     #[unstable(feature = "str_copy_from_str", issue = "159841")]
     #[track_caller]
-    pub fn copy_from_str(&mut self, src: &str) {
+    pub const fn copy_from_str(&mut self, src: &str) {
         // SAFETY: `copy_from_slice` panics unless the lengths are equal, and copying same-length
         // UTF-8 into a `str` keeps it valid UTF-8.
         let me = unsafe { self.as_bytes_mut() };
@@ -3052,7 +3052,7 @@ impl str {
     ///
     /// 'Whitespace' refers to the definition used by
     /// [`u8::is_ascii_whitespace`]. Importantly, this definition excludes
-    /// the U+000B code point even though it has the Unicode [`White_Space`] property
+    /// U+000B VERTICAL TAB, even though it has the Unicode [`White_Space`] property
     /// and is removed by [`str::trim_start`].
     ///
     /// [`u8::is_ascii_whitespace`]: u8::is_ascii_whitespace
@@ -3080,7 +3080,7 @@ impl str {
     ///
     /// 'Whitespace' refers to the definition used by
     /// [`u8::is_ascii_whitespace`]. Importantly, this definition excludes
-    /// the U+000B code point even though it has the Unicode [`White_Space`] property
+    /// U+000B VERTICAL TAB, even though it has the Unicode [`White_Space`] property
     /// and is removed by [`str::trim_end`].
     ///
     /// [`u8::is_ascii_whitespace`]: u8::is_ascii_whitespace
@@ -3109,7 +3109,7 @@ impl str {
     ///
     /// 'Whitespace' refers to the definition used by
     /// [`u8::is_ascii_whitespace`]. Importantly, this definition excludes
-    /// the U+000B code point even though it has the Unicode [`White_Space`] property
+    /// U+000B VERTICAL TAB, even though it has the Unicode [`White_Space`] property
     /// and is removed by [`str::trim`].
     ///
     /// [`u8::is_ascii_whitespace`]: u8::is_ascii_whitespace

@@ -7,7 +7,7 @@ mod simd;
 
 use std::assert_matches;
 
-use rustc_abi::{FieldIdx, HasDataLayout, Size, VariantIdx};
+use rustc_abi::{FieldIdx, HasDataLayout, Signedness, Size, VariantIdx};
 use rustc_apfloat::ieee::{Double, Half, Quad, Single};
 use rustc_ast::{IntTy, UintTy};
 use rustc_middle::mir::interpret::{CTFE_ALLOC_SALT, read_target_uint, write_target_uint};
@@ -71,12 +71,12 @@ pub enum VarArgCompatible {
     Incompatible,
     /// `T` and `U` are corresponding signed and unsigned integer types.
     /// This is compatible only if the value can be represented in both types.
-    CastIntTo { source_is_signed: bool },
+    CastIntTo { source_signedness: Signedness },
 }
 
 /// Directly returns an `Allocation` containing an absolute path representation of the given type.
 pub(crate) fn alloc_type_name<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> (AllocId, u64) {
-    let path = crate::util::type_name(tcx, ty);
+    let path = crate::util::type_name_and_path(tcx, ty);
     let bytes = path.into_bytes();
     let len = bytes.len().try_into().unwrap();
     (tcx.allocate_bytes_dedup(bytes, CTFE_ALLOC_SALT), len)
@@ -275,7 +275,7 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
                     // Pattern types have the same number of variants as their base type.
                     // Even if we restrict e.g. which variants are valid, the variants are essentially just uninhabited.
                     // And `Result<(), !>` still has two variants according to `variant_count`.
-                    ty::Pat(base, _) => *base,
+                    ty::Pat(base, _) => base,
                     _ => tp_ty,
                 };
                 let val = match ty.kind() {
@@ -446,7 +446,7 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
                 let (a_offset, b_offset, is_addr) = if M::Provenance::OFFSET_IS_ADDR {
                     (a.addr().bytes(), b.addr().bytes(), /*is_addr*/ true)
                 } else {
-                    match (self.ptr_try_get_alloc_id(a, 0), self.ptr_try_get_alloc_id(b, 0)) {
+                    match (self.ptr_try_get_alloc_id(a), self.ptr_try_get_alloc_id(b)) {
                         (Err(a), Err(b)) => {
                             // Neither pointer points to an allocation, so they are both absolute.
                             (a, b, /*is_addr*/ true)
@@ -518,8 +518,8 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
                     .map_err_kind(|_| {
                         // This could mean they point to different allocations, or they point to the same allocation
                         // but not the entire range between the pointers is in-bounds.
-                        if let Ok((a_alloc_id, ..)) = self.ptr_try_get_alloc_id(a, 0)
-                            && let Ok((b_alloc_id, ..)) = self.ptr_try_get_alloc_id(b, 0)
+                        if let Ok((a_alloc_id, ..)) = self.ptr_try_get_alloc_id(a)
+                            && let Ok((b_alloc_id, ..)) = self.ptr_try_get_alloc_id(b)
                             && a_alloc_id == b_alloc_id
                         {
                             err_ub_format!(
@@ -673,6 +673,47 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
                 }
             }
 
+            sym::scalbn => {
+                let arg = self.read_immediate(&args[0])?;
+                let exp = self.read_immediate(&args[1])?;
+
+                let ty::Float(float_ty) = arg.layout.ty.kind() else {
+                    span_bug!(
+                        self.cur_span(),
+                        "non-float type for float intrinsic: {}",
+                        arg.layout.ty,
+                    );
+                };
+
+                let res = match float_ty {
+                    FloatTy::F16 => self.scalbn_intrinsic::<Half>(arg, exp)?,
+                    FloatTy::F32 => self.scalbn_intrinsic::<Single>(arg, exp)?,
+                    FloatTy::F64 => self.scalbn_intrinsic::<Double>(arg, exp)?,
+                    FloatTy::F128 => self.scalbn_intrinsic::<Quad>(arg, exp)?,
+                };
+                self.write_scalar(res, dest)?;
+            }
+
+            sym::ilogb => {
+                let arg = self.read_immediate(&args[0])?;
+
+                let ty::Float(float_ty) = arg.layout.ty.kind() else {
+                    span_bug!(
+                        self.cur_span(),
+                        "non-float type for float intrinsic: {}",
+                        arg.layout.ty,
+                    );
+                };
+
+                let res = match float_ty {
+                    FloatTy::F16 => self.ilogb_intrinsic::<Half>(arg)?,
+                    FloatTy::F32 => self.ilogb_intrinsic::<Single>(arg)?,
+                    FloatTy::F64 => self.ilogb_intrinsic::<Double>(arg)?,
+                    FloatTy::F128 => self.ilogb_intrinsic::<Quad>(arg)?,
+                };
+                self.write_scalar(res, dest)?;
+            }
+
             sym::va_copy => {
                 let va_list = self.deref_pointer(&args[0])?;
 
@@ -756,17 +797,16 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
                 callee_ty,
                 caller_ty,
             ),
-            VarArgCompatible::CastIntTo { source_is_signed } => {
+            VarArgCompatible::CastIntTo { source_signedness } => {
                 // Check that the value can be represented in the target type.
                 let size = arg_mplace.layout.size;
                 let scalar = self.read_scalar(arg_mplace)?;
                 if scalar.to_int(size)? < 0 {
                     throw_ub_format!(
                         "va_arg value mismatch: value `{value}_{caller_ty}` cannot be represented by type `{callee_ty}`",
-                        value = if source_is_signed {
-                            scalar.to_int(size)?.to_string()
-                        } else {
-                            scalar.to_uint(size)?.to_string()
+                        value = match source_signedness {
+                            Signedness::Signed => scalar.to_int(size)?.to_string(),
+                            Signedness::Unsigned => scalar.to_uint(size)?.to_string(),
                         }
                     )
                 }
@@ -798,7 +838,7 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
         // guaranteed by our `VaList::next_arg` docs, but it is needed for Miri itself when it
         // checks whether shims were called with the right arguments. We should eventually put this
         // into the docs as well.
-        if self.identical_c_types(caller_type, callee_type) {
+        if self.identical_c_types(caller_type, callee_type)? {
             return interp_ok(VarArgCompatible::Compatible);
         }
 
@@ -832,20 +872,18 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
 
                 // Accept the cast if one type is pointer to void, and the other is a pointer to
                 // a character type (`char`, `unsigned char` and `signed char`).
-                if caller_target_ty.is_c_void(self.tcx.tcx) && is_c_char(*callee_target_ty) {
+                if caller_target_ty.is_c_void(self.tcx.tcx) && is_c_char(callee_target_ty) {
                     return interp_ok(VarArgCompatible::Compatible);
                 }
-                if callee_target_ty.is_c_void(self.tcx.tcx) && is_c_char(*caller_target_ty) {
+                if callee_target_ty.is_c_void(self.tcx.tcx) && is_c_char(caller_target_ty) {
                     return interp_ok(VarArgCompatible::Compatible);
                 }
 
                 // Accept the cast if both types are pointers to compatible types.
-                match self
-                    .validate_c_variadic_compatible_ty(*caller_target_ty, *callee_target_ty)?
-                {
+                match self.validate_c_variadic_compatible_ty(caller_target_ty, callee_target_ty)? {
                     VarArgCompatible::Incompatible => interp_ok(VarArgCompatible::Incompatible),
                     VarArgCompatible::Compatible => interp_ok(VarArgCompatible::Compatible),
-                    VarArgCompatible::CastIntTo { source_is_signed: _ } => {
+                    VarArgCompatible::CastIntTo { source_signedness: _ } => {
                         // The integer cast check is not needed when the value is behind a pointer.
                         interp_ok(VarArgCompatible::Compatible)
                     }
@@ -854,10 +892,10 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
             // - "one type is a signed integer type, the other type is the corresponding unsigned integer type,
             //   and the value is representable in both types"
             (ty::Int(_), ty::Uint(_)) => {
-                interp_ok(VarArgCompatible::CastIntTo { source_is_signed: true })
+                interp_ok(VarArgCompatible::CastIntTo { source_signedness: Signedness::Signed })
             }
             (ty::Uint(_), ty::Int(_)) => {
-                interp_ok(VarArgCompatible::CastIntTo { source_is_signed: false })
+                interp_ok(VarArgCompatible::CastIntTo { source_signedness: Signedness::Unsigned })
             }
             // - "or, the type of the next argument is nullptr_t and type is a pointer type that has the same
             //   representation and alignment requirements as a pointer to a character type"
@@ -958,7 +996,7 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
             self.binary_op(mir_op.wrapping_to_overflowing().unwrap(), l, r)?.to_scalar_pair();
         interp_ok(if overflowed.to_bool()? {
             let size = l.layout.size;
-            if l.layout.backend_repr.is_signed() {
+            if l.layout.backend_repr.signedness().is_signed() {
                 // For signed ints the saturated value depends on the sign of the first
                 // term since the sign of the second term can be inferred from this and
                 // the fact that the operation has overflowed (if either is 0 no
@@ -1190,7 +1228,7 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
     {
         let x: F = arg.to_scalar().to_float()?;
         match name {
-            // bitwise, no NaN adjustments
+            // fabs is bitwise, no NaN adjustments.
             sym::fabs => interp_ok(x.abs().into()),
 
             sym::floor => self.float_round(x, rustc_apfloat::Round::TowardNegative),
@@ -1201,6 +1239,45 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
 
             _ => bug!("not a unary float intrinsic: {}", name),
         }
+    }
+
+    fn scalbn_intrinsic<F>(
+        &self,
+        arg: ImmTy<'tcx, M::Provenance>,
+        exp: ImmTy<'tcx, M::Provenance>,
+    ) -> InterpResult<'tcx, Scalar<M::Provenance>>
+    where
+        F: rustc_apfloat::Float + rustc_apfloat::FloatConvert<F> + Into<Scalar<M::Provenance>>,
+    {
+        let arg: F = arg.to_scalar().to_float()?;
+        let exp: i32 = exp.to_scalar().to_i32()?;
+
+        let res = arg.scalbn(exp);
+        let res = self.adjust_nan(res, &[arg]);
+        interp_ok(res.into())
+    }
+
+    fn ilogb_intrinsic<F>(
+        &mut self,
+        arg: ImmTy<'tcx, M::Provenance>,
+    ) -> InterpResult<'tcx, Scalar<M::Provenance>>
+    where
+        F: rustc_apfloat::Float + rustc_apfloat::FloatConvert<F> + Into<Scalar<M::Provenance>>,
+    {
+        let x: F = arg.to_scalar().to_float()?;
+
+        // We handle the special values manually, according to the intrinsic docs:
+        // 0 and NaN are UB, infinity returns i32::MAX.
+
+        if x.is_zero() {
+            throw_ub_format!("`ilogb` called on zero");
+        }
+
+        if x.is_nan() {
+            throw_ub_format!("`ilogb` called on NaN");
+        }
+
+        interp_ok(Scalar::from_i32(if x.is_infinite() { i32::MAX } else { x.ilogb() }))
     }
 
     fn binop_float_intrinsic<F>(
@@ -1376,7 +1453,7 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
         };
 
         for (i, field) in adt.non_enum_variant().fields.iter().enumerate() {
-            if field.ty(*self.tcx, *substs).skip_norm_wip().is_raw_ptr() {
+            if field.ty(*self.tcx, substs).skip_norm_wip().is_raw_ptr() {
                 return self.project_field(&va_list_inner, FieldIdx::from_usize(i));
             }
         }

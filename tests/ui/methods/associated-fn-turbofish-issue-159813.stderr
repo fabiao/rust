@@ -1,6 +1,7 @@
 error[E0599]: no method named `kind` found for enum `Option<T>` in the current scope
   --> $DIR/associated-fn-turbofish-issue-159813.rs:15:12
    |
+LL |     let _value = Some(2_i32);
 LL |     _value.kind();
    |            ^^^^ this is an associated function, not a method
    |
@@ -8,6 +9,7 @@ LL |     _value.kind();
 note: the candidate is defined in the trait `Kind`
   --> $DIR/associated-fn-turbofish-issue-159813.rs:6:5
    |
+LL | trait Kind {
 LL |     fn kind();
    |     ^^^^^^^^^^
 help: use associated function syntax instead

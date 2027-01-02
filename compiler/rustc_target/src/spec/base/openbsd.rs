@@ -1,8 +1,9 @@
-use crate::spec::{FramePointer, Os, RelroLevel, TargetOptions, TlsModel, cvs};
+use crate::spec::{Env, FramePointer, Os, RelroLevel, TargetOptions, TlsModel, cvs};
 
 pub(crate) fn opts() -> TargetOptions {
     TargetOptions {
         os: Os::OpenBsd,
+        env: Env::OpenBsdCurrent,
         dynamic_linking: true,
         families: cvs!["unix"],
         has_rpath: true,
@@ -12,6 +13,6 @@ pub(crate) fn opts() -> TargetOptions {
         relro_level: RelroLevel::Full,
         default_dwarf_version: 2,
         tls_model: TlsModel::Emulated,
-        ..Default::default()
+        ..
     }
 }

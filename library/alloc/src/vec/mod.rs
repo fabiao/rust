@@ -61,7 +61,8 @@
 //! The parts of a [`Vec`] have the following invariants:
 //!
 //! * If [`size_of::<T>()`](size_of) and `cap` are non-zero, then:
-//!   - `ptr` must point to the start of a memory block [*currently allocated*] via `alloc`.
+//!   - `ptr` must point to the start of a memory block allocated with `alloc`; the vector takes
+//!     ownership of this memory block.
 //!   - [`Layout::array::<T>(cap)`] must [*fit*] the memory block of `ptr`. In particular,
 //!     * `T` must have the same alignment as the [`Layout`] `ptr` was allocated with, and
 //!     * `size_of::<T>() * cap` must be at least the size of the [`Layout`] `ptr` was
@@ -89,7 +90,6 @@
 //! deallocating.
 //!
 //! [*fit*]: crate::alloc::Allocator#memory-fitting
-//! [*currently allocated*]: crate::alloc::Allocator#currently-allocated-memory
 //! [`allocate`]: crate::alloc::Allocator::allocate
 //! [`push`]: Vec::push
 //! [`ptr::NonNull::dangling`]: NonNull::dangling
@@ -107,6 +107,8 @@ use core::iter;
 use core::marker::{Destruct, Freeze, PhantomData};
 use core::mem::{self, Assume, ManuallyDrop, MaybeUninit, SizedTypeProperties, TransmuteFrom};
 use core::ops::{self, Index, IndexMut, Range, RangeBounds};
+#[cfg(not(no_global_oom_handling))]
+use core::ops::{Residual, Try};
 use core::ptr::{self, NonNull};
 use core::slice::{self, SliceIndex};
 use core::{cmp, fmt, hint, intrinsics, ub_checks};
@@ -117,6 +119,7 @@ use crate::alloc::{Allocator, AllocatorNightly, Global};
 use crate::borrow::{Cow, ToOwned};
 use crate::boxed::Box;
 use crate::collections::TryReserveError;
+use crate::collections::retain::retain_raw;
 use crate::raw_vec::RawVec;
 
 mod extract_if;
@@ -761,6 +764,46 @@ impl<T> Vec<T> {
         F: FnMut(usize) -> T,
     {
         (0..length).map(f).collect()
+    }
+
+    /// Creates a `Vec<T>` where each element is produced by calling `f` with
+    /// that element's index while walking forward through the `Vec<T>`.
+    /// This `f` may `branch()` to its residual, short circuiting the function.
+    ///
+    /// The return type of this function depends on the return type of the closure.
+    /// If you return `Result<T, E>` from the closure, you’ll get a `Result<Vec<T>, E>`.
+    /// If you return `Option<T>` from the closure, you’ll get an `Option<Vec<T>>`.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// #![feature(vec_try_from_fn)]
+    ///
+    /// let vec: Result<Vec<u8>, _> = Vec::try_from_fn(5, |i| i.try_into());
+    /// assert_eq!(vec, Ok(vec![0, 1, 2, 3, 4]));
+    ///
+    /// let vec: Result<Vec<i8>, _> = Vec::try_from_fn(200, |i| i.try_into());
+    /// assert!(vec.is_err());
+    ///
+    /// let vec: Option<Vec<_>> = Vec::try_from_fn(4, |i| i.checked_add(100));
+    /// assert_eq!(vec, Some(vec![100, 101, 102, 103]));
+    ///
+    /// let vec: Option<Vec<_>> = Vec::try_from_fn(4, |i| i.checked_sub(100));
+    /// assert_eq!(vec, None);
+    /// ```
+    #[cfg(not(no_global_oom_handling))]
+    #[inline]
+    #[unstable(feature = "vec_try_from_fn", issue = "167978")]
+    pub fn try_from_fn<R, F>(length: usize, mut f: F) -> <R::Residual as Residual<Vec<T>>>::TryType
+    where
+        R: Try<Residual: Residual<Vec<T>>, Output = T>,
+        F: FnMut(usize) -> R,
+    {
+        let mut me = Vec::try_with_capacity(length).unwrap_or(Vec::new());
+        for i in 0..length {
+            me.push(f(i)?);
+        }
+        <_>::from_output(me)
     }
 
     /// Decomposes a `Vec<T>` into its raw components: `(pointer, length, capacity)`.
@@ -2434,19 +2477,13 @@ impl<T, A: Allocator> Vec<T, A> {
     /// assert_eq!(vec, [2, 3, 4]);
     /// ```
     #[stable(feature = "vec_retain_mut", since = "1.61.0")]
-    pub fn retain_mut<F>(&mut self, mut f: F)
+    pub fn retain_mut<F>(&mut self, f: F)
     where
         F: FnMut(&mut T) -> bool,
     {
-        let original_len = self.len();
-
-        if original_len == 0 {
-            // Empty case: explicit return allows better optimization, vs letting compiler infer it
-            return;
-        }
-
         #[cfg(all(target_arch = "aarch64", target_feature = "sve"))]
         {
+            let original_len = self.len();
             let long_enough = match mem::size_of::<T>() {
                 1 => original_len >= sve_retain::MIN_SVE_SIZE_1,
                 2 => original_len >= sve_retain::MIN_SVE_SIZE_2,
@@ -2461,87 +2498,12 @@ impl<T, A: Allocator> Vec<T, A> {
             }
         }
 
-        // Vec: [Kept, Kept, Hole, Hole, Hole, Hole, Unchecked, Unchecked]
-        //      |            ^- write                ^- read             |
-        //      |<-              original_len                          ->|
-        // Kept: Elements which predicate returns true on.
-        // Hole: Moved or dropped element slot.
-        // Unchecked: Unchecked valid elements.
-        //
-        // This drop guard will be invoked when predicate or `drop` of element panicked.
-        // It shifts unchecked elements to cover holes and `set_len` to the correct length.
-        // In cases when predicate and `drop` never panick, it will be optimized out.
-        struct PanicGuard<'a, T, A: Allocator> {
-            v: &'a mut Vec<T, A>,
-            read: usize,
-            write: usize,
-            original_len: usize,
-        }
-
-        impl<T, A: Allocator> Drop for PanicGuard<'_, T, A> {
-            #[cold]
-            fn drop(&mut self) {
-                let remaining = self.original_len - self.read;
-                // SAFETY: Trailing unchecked items must be valid since we never touch them.
-                unsafe {
-                    ptr::copy(
-                        self.v.as_ptr().add(self.read),
-                        self.v.as_mut_ptr().add(self.write),
-                        remaining,
-                    );
-                }
-                // SAFETY: After filling holes, all items are in contiguous memory.
-                unsafe {
-                    self.v.set_len(self.write + remaining);
-                }
-            }
-        }
-
-        let mut read = 0;
-        loop {
-            // SAFETY: read < original_len
-            let cur = unsafe { self.get_unchecked_mut(read) };
-            if hint::unlikely(!f(cur)) {
-                break;
-            }
-            read += 1;
-            if read == original_len {
-                // All elements are kept, return early.
-                return;
-            }
-        }
-
-        // Critical section starts here and at least one element is going to be removed.
-        // Advance `g.read` early to avoid double drop if `drop_in_place` panicked.
-        let mut g = PanicGuard { v: self, read: read + 1, write: read, original_len };
-        // SAFETY: previous `read` is always less than original_len.
-        unsafe { ptr::drop_in_place(&mut *g.v.as_mut_ptr().add(read)) };
-
-        while g.read < g.original_len {
-            // SAFETY: `read` is always less than original_len.
-            let cur = unsafe { &mut *g.v.as_mut_ptr().add(g.read) };
-            if !f(cur) {
-                // Advance `read` early to avoid double drop if `drop_in_place` panicked.
-                g.read += 1;
-                // SAFETY: We never touch this element again after dropped.
-                unsafe { ptr::drop_in_place(cur) };
-            } else {
-                // SAFETY: `read` > `write`, so the slots don't overlap.
-                // We use copy for move, and never touch the source element again.
-                unsafe {
-                    let hole = g.v.as_mut_ptr().add(g.write);
-                    ptr::copy_nonoverlapping(cur, hole, 1);
-                }
-                g.write += 1;
-                g.read += 1;
-            }
-        }
-
-        // We are leaving the critical section and no panic happened,
-        // Commit the length change and forget the guard.
-        // SAFETY: `write` is always less than or equal to original_len.
-        unsafe { g.v.set_len(g.write) };
-        mem::forget(g);
+        let buf = self.as_mut_ptr();
+        let front_len = self.len();
+        // SAFETY: `buf[..len]` is initialized. `front_len == self.len`,
+        // so `back` won't be accessed.
+        // Specify `SINGLE_REGION` true because `front_len` always equals `self.len`.
+        unsafe { retain_raw::<true, _, _>(buf, front_len, buf, &mut self.len, f) }
     }
 
     /// Retains only the elements specified by the predicate, passing a mutable reference to it.

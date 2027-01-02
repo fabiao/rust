@@ -470,7 +470,11 @@ pub fn check_crate(krate: &ast::Crate, sess: &Session, features: &Features) {
     gate_all!(internal_syntax, "this syntax is internal");
     gate_all!(more_qualified_paths, "usage of qualified paths in this context is experimental");
     gate_all!(move_expr, "`move(expr)` syntax is experimental");
-    gate_all!(mut_ref, "mutable by-reference bindings are experimental");
+    gate_all!(
+        mut_ref,
+        "mutable by-reference bindings are experimental",
+        "you might have meant to write `ref mut` instead"
+    );
     gate_all!(mut_restriction, "`mut` restrictions are experimental");
     gate_all!(pin_ergonomics, "pinned reference syntax is experimental");
     gate_all!(postfix_match, "postfix match is experimental");
@@ -480,6 +484,7 @@ pub fn check_crate(krate: &ast::Crate, sess: &Session, features: &Features) {
         "`fn(#[rustc_splat] (a, ...))` is incomplete",
         "call as func((a, ...)) instead"
     );
+    gate_all!(stmt_expr_attributes, "potentially ambiguous expression attributes are unstable");
     gate_all!(super_let, "`super let` is experimental");
     gate_all!(try_blocks_heterogeneous, "`try bikeshed` expression is experimental");
     gate_all!(unnamed_enum_variants, "unnamed enum variants are experimental");
@@ -522,7 +527,7 @@ pub fn check_crate(krate: &ast::Crate, sess: &Session, features: &Features) {
     //            consult T-types and T-lang first! Do **not** just remove the `-Z` check!
     //
     // NOTE: `T: !Bound` means "`T` implements `Bound` negatively",
-    //       it does **not** mean "`T` doesn't implement `Bound` (positively or negatively)"!
+    //       it does **not** mean "`T` doesn't implement `Bound` (positively)"!
     //       The latter would be a SemVer hazard!
     if !sess.opts.unstable_opts.internal_testing_features || !visitor.features.negative_bounds() {
         for &span in spans.get(&sym::negative_bounds).into_flat_iter() {
@@ -595,6 +600,14 @@ pub fn check_crate(krate: &ast::Crate, sess: &Session, features: &Features) {
             && !span.allows_unstable(sym::min_specialization)
         {
             feature_warn(visitor.sess, sym::specialization, span, "specialization is experimental");
+        }
+    }
+    for &span in spans.get(&sym::stmt_expr_attributes_soft).into_flat_iter() {
+        if !visitor.features.stmt_expr_attributes()
+            && !span.allows_unstable(sym::stmt_expr_attributes)
+        {
+            let explain = "ambiguous expression attributes are unstable";
+            feature_warn(visitor.sess, sym::stmt_expr_attributes, span, explain);
         }
     }
 
@@ -777,6 +790,22 @@ fn check_features_requiring_new_solver(sess: &Session, features: &Features) {
         sess.dcx().emit_err(diagnostics::MissingDependentFeatures {
             parent_span: gca_span,
             parent: sym::gca_const_items,
+            missing: String::from("-Znext-solver=globally"),
+        });
+    }
+
+    // Require the new solver with unsafe binders. It's just too much work to
+    // support both solvers.
+    if let Some(unsafe_binders_span) = features
+        .enabled_lang_features()
+        .iter()
+        .find(|feat| feat.gate_name == sym::unsafe_binders)
+        .map(|feat| feat.attr_sp)
+    {
+        #[allow(rustc::symbol_intern_string_literal)]
+        sess.dcx().emit_err(diagnostics::MissingDependentFeatures {
+            parent_span: unsafe_binders_span,
+            parent: sym::unsafe_binders,
             missing: String::from("-Znext-solver=globally"),
         });
     }

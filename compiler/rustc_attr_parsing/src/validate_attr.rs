@@ -55,7 +55,7 @@ pub fn parse_meta<'a>(psess: &'a ParseSess, attr: &Attribute) -> PResult<'a, Met
                             MetaItemKind::NameValue(lit)
                         }
                         Err(err) => {
-                            let guar = report_lit_error(psess, err, token_lit, expr.span);
+                            let guar = report_lit_error(psess, err, expr.span);
                             let lit = ast::MetaItemLit {
                                 symbol: token_lit.symbol,
                                 suffix: token_lit.suffix,
@@ -162,7 +162,7 @@ pub fn emit_malformed_attribute(
 ) {
     // Some of previously accepted forms were used in practice,
     // report them as warnings for now.
-    let should_warn = |name| matches!(name, sym::doc | sym::link | sym::test | sym::bench);
+    let should_warn = |name| matches!(name, sym::test | sym::bench);
 
     let error_msg = format!("malformed `{name}` attribute input");
     let mut suggestions = vec![];

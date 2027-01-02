@@ -1,7 +1,7 @@
-//@ revisions: current next
+//@ revisions: old next
 //@ ignore-compare-mode-next-solver (explicit revisions)
+//@[old] compile-flags: -Znext-solver=coherence
 //@[next] compile-flags: -Znext-solver
-//@[next] check-pass
 // Test from trait-system-refactor-initiative#241:
 // Used to ICE in mir typeck because of ambiguity in the new solver.
 // The wrong (first) trait bound was selected.
@@ -10,10 +10,10 @@
 
 trait Super<'a> {}
 trait Trait<'a>: Super<'a> + for<'hr> Super<'hr> {}
-//[current]~^ ERROR type annotations needed: cannot satisfy `Self: Super<'a>`
+//[old]~^ ERROR type annotations needed: cannot satisfy `Self: Super<'a>`
 
 fn foo<'a>(x: Box<dyn Trait<'a>>) -> Box<dyn Super<'a>> {
-    x
+    x //[next]~ ERROR: type annotations needed: cannot satisfy `dyn Trait<'_>: Unsize<dyn Super<'_>>`
 }
 
 fn main() {}

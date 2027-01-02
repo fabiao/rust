@@ -60,7 +60,7 @@ fn do_check_simd_vector_abi<'tcx>(
 ) {
     let codegen_attrs = tcx.codegen_fn_attrs(def_id);
     let have_feature = |feat: Symbol| {
-        let target_feats = tcx.sess.internal_target_features.contains(&feat);
+        let target_feats = tcx.sess.rust_target_features.contains(&feat);
         let fn_feats = codegen_attrs.target_features.iter().any(|x| x.name == feat);
         target_feats || fn_feats
     };
@@ -137,39 +137,12 @@ fn do_check_simd_vector_abi<'tcx>(
     }
 }
 
-/// Emit an error when a non-rustic ABI has unsized parameters.
-/// Unsized types do not have a stable layout, so should not be used with stable ABIs.
-/// `is_call` indicates whether this is a call-site check or a definition-site check;
-/// this is only relevant for the wording in the emitted error.
-fn do_check_unsized_params<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
-    is_call: bool,
-    loc: impl Fn() -> (Span, HirId),
-) {
-    // Unsized parameters are allowed with the (unstable) "Rust" (and similar) ABIs.
-    if fn_abi.conv.is_rustic_abi() {
-        return;
-    }
-
-    for arg_abi in fn_abi.args.iter() {
-        if !arg_abi.layout.layout.is_sized() {
-            let (span, _hir_id) = loc();
-            tcx.dcx().emit_err(diagnostics::AbiErrorUnsupportedUnsizedParameter {
-                span,
-                ty: arg_abi.layout.ty,
-                is_call,
-            });
-        }
-    }
-}
-
 /// Checks the ABI of an Instance, emitting an error when:
 ///
 /// - a non-rustic ABI uses unsized parameters
 /// - the signature requires target features that are not enabled
 fn check_instance_abi<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) {
-    let typing_env = ty::TypingEnv::fully_monomorphized();
+    let typing_env = ty::TypingEnv::fully_monomorphized_no_rigid_aliases();
     let ty_no_binder = tcx.type_of(instance.def.def_id()).skip_binder();
     if ty_no_binder.is_fn() && ty_no_binder.fn_sig_abi(tcx) == ExternAbi::LlvmIntrinsic {
         // We disable all checks for the llvm-intrinsic ABI to allow linking to arbitrary
@@ -199,7 +172,6 @@ fn check_instance_abi<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) {
             def_id.as_local().map(|did| tcx.local_def_id_to_hir_id(did)).unwrap_or(CRATE_HIR_ID),
         )
     };
-    do_check_unsized_params(tcx, abi, /*is_call*/ false, loc);
     do_check_simd_vector_abi(tcx, abi, instance.def_id(), /*is_call*/ false, loc);
 }
 
@@ -213,6 +185,7 @@ fn check_call_site_abi<'tcx>(
     caller: Instance<'tcx>,
     loc: impl Fn() -> (Span, HirId) + Copy,
 ) {
+    let typing_env = ty::TypingEnv::fully_monomorphized_no_rigid_aliases();
     let extern_abi = callee.fn_sig_abi(tcx);
     if extern_abi.is_rustic_abi() {
         // We directly handle the soundness of Rust ABIs -- so let's skip the majority of
@@ -225,8 +198,7 @@ fn check_call_site_abi<'tcx>(
     if extern_abi == ExternAbi::LlvmIntrinsic {
         // We disable all checks for the llvm-intrinsic ABI to allow linking to arbitrary
         // LLVM intrinsics. The caller is responsible for ensuring the ABI makes sense.
-        let typing_env = ty::TypingEnv::fully_monomorphized();
-        match *callee.kind() {
+        match callee.kind() {
             ty::FnDef(def_id, args) => {
                 let instance = ty::Instance::expect_resolve(
                     tcx,
@@ -256,13 +228,12 @@ fn check_call_site_abi<'tcx>(
             }
         };
     }
-    let typing_env = ty::TypingEnv::fully_monomorphized();
     let callee = caller.instantiate_mir_and_normalize_erasing_regions(
         tcx,
         typing_env,
         ty::EarlyBinder::bind(tcx, callee),
     );
-    let callee_abi = match *callee.kind() {
+    let callee_abi = match callee.kind() {
         ty::FnPtr(..) => {
             let sig = callee.fn_sig(tcx);
             match tcx.fn_abi_of_fn_ptr(typing_env.as_query_input((sig, ty::List::empty()))) {
@@ -321,14 +292,13 @@ fn check_call_site_abi<'tcx>(
         }
     };
 
-    do_check_unsized_params(tcx, callee_abi, /*is_call*/ true, loc);
     do_check_simd_vector_abi(tcx, callee_abi, caller.def_id(), /*is_call*/ true, loc);
 }
 
 fn check_callees_abi<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>, body: &mir::Body<'tcx>) {
     // Check all function call terminators.
     for (bb, _data) in traversal::mono_reachable(body, tcx, instance) {
-        let terminator = body.basic_blocks[bb].terminator();
+        let terminator = &body.basic_blocks[bb].terminator;
         match terminator.kind {
             mir::TerminatorKind::Call { ref func, ref fn_span, .. }
             | mir::TerminatorKind::TailCall { ref func, ref fn_span, .. } => {

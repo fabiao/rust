@@ -84,7 +84,7 @@ impl<'tcx> rustc_abi::HasDataLayout for GlobalAsmContext<'_, 'tcx> {
 
 impl<'tcx> HasTypingEnv<'tcx> for GlobalAsmContext<'_, 'tcx> {
     fn typing_env(&self) -> ty::TypingEnv<'tcx> {
-        ty::TypingEnv::fully_monomorphized()
+        ty::TypingEnv::fully_monomorphized_no_rigid_aliases()
     }
 }
 
@@ -114,7 +114,6 @@ fn codegen_global_asm_inner<'tcx>(
                         match value {
                             ConstScalar::Int(int) => {
                                 let string = rustc_codegen_ssa::common::asm_const_to_str(
-                                    tcx,
                                     span,
                                     int,
                                     FullyMonomorphizedLayoutCx(tcx).layout_of(ty),

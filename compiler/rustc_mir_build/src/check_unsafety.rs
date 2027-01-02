@@ -347,7 +347,8 @@ impl<'a, 'tcx> Visitor<'a, 'tcx> for UnsafetyVisitor<'a, 'tcx> {
             | ExprKind::VarRef { .. }
             | ExprKind::UpvarRef { .. }
             | ExprKind::Scope { .. }
-            | ExprKind::Cast { .. } => {}
+            | ExprKind::Cast { .. }
+            | ExprKind::ViewProjection { .. } => {}
 
             ExprKind::RawBorrow { .. }
             | ExprKind::Adt { .. }
@@ -412,7 +413,7 @@ impl<'a, 'tcx> Visitor<'a, 'tcx> for UnsafetyVisitor<'a, 'tcx> {
             ExprKind::Call { fun, ty: _, args: _, from_hir_call: _, fn_span: _ } => {
                 let fn_ty = self.thir[fun].ty;
                 let safety = fn_ty.fn_sig_safety(self.tcx);
-                let (callee_features, safe_target_features): (&[_], _) = match *fn_ty.kind() {
+                let (callee_features, safe_target_features): (&[_], _) = match fn_ty.kind() {
                     ty::FnDef(func_id, ..) => {
                         let cg_attrs = self.tcx.codegen_fn_attrs(func_id);
                         (&cg_attrs.target_features, cg_attrs.safe_target_features)
@@ -420,13 +421,10 @@ impl<'a, 'tcx> Visitor<'a, 'tcx> for UnsafetyVisitor<'a, 'tcx> {
                     _ => (&[], false),
                 };
                 if safety.is_unsafe() && !safe_target_features {
-                    let func_id = if let ty::FnDef(func_id, _) = fn_ty.kind() {
-                        Some(*func_id)
-                    } else {
-                        None
-                    };
+                    let func_id =
+                        if let ty::FnDef(func_id, _) = fn_ty.kind() { Some(func_id) } else { None };
                     self.requires_unsafe(expr.span, CallToUnsafeFunction(func_id));
-                } else if let &ty::FnDef(func_did, _) = fn_ty.kind() {
+                } else if let ty::FnDef(func_did, _) = fn_ty.kind() {
                     if !self
                         .tcx
                         .is_target_feature_call_safe(callee_features, self.body_target_features)
@@ -446,7 +444,7 @@ impl<'a, 'tcx> Visitor<'a, 'tcx> for UnsafetyVisitor<'a, 'tcx> {
                         let build_enabled = self
                             .tcx
                             .sess
-                            .internal_target_features
+                            .rust_target_features
                             .iter()
                             .copied()
                             .filter(|feature| missing.contains(feature))
@@ -847,7 +845,7 @@ impl UnsafeOpKind {
         let note_non_inherited = tcx.hir_parent_iter(hir_context).find(|(id, node)| {
             if let hir::Node::Expr(block) = node
                 && let hir::ExprKind::Block(block, _) = block.kind
-                && let hir::BlockCheckMode::UnsafeBlock(_) = block.rules
+                && block.is_unsafe()
             {
                 true
             } else if let Some(sig) = tcx.hir_fn_sig_by_hir_id(*id)

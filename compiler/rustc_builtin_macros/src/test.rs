@@ -73,7 +73,7 @@ pub(crate) fn expand_test_case(
     }
 
     let ret = if is_stmt {
-        Annotatable::Stmt(Box::new(ecx.stmt_item(item.span, item)))
+        Annotatable::Stmt(ecx.stmt_item(item.span, item))
     } else {
         Annotatable::Item(item)
     };
@@ -121,7 +121,7 @@ pub(crate) fn expand_test_or_bench(
     let ast::ItemKind::Fn(fn_) = &item.kind else {
         not_testable_error(cx, is_bench, attr_sp, Some(&item));
         return if is_stmt {
-            vec![Annotatable::Stmt(Box::new(cx.stmt_item(item.span, item)))]
+            vec![Annotatable::Stmt(cx.stmt_item(item.span, item))]
         } else {
             vec![Annotatable::Item(item)]
         };
@@ -155,7 +155,7 @@ pub(crate) fn expand_test_or_bench(
     };
     if check_result.is_err() {
         return if is_stmt {
-            vec![Annotatable::Stmt(Box::new(cx.stmt_item(item.span, item)))]
+            vec![Annotatable::Stmt(cx.stmt_item(item.span, item))]
         } else {
             vec![Annotatable::Item(item)]
         };
@@ -200,6 +200,8 @@ pub(crate) fn expand_test_or_bench(
     };
 
     let test_fn = if is_bench {
+        let name_sp = cx.with_def_site_ctxt(fn_.ident.span);
+        let arg_ty_sp = cx.with_def_site_ctxt(fn_.sig.decl.inputs[0].ty.span);
         // avoid name collisions by using the function name within the identifier, see bug #148275
         let bencher_param = Symbol::intern(&format!("__bench_{}", fn_.ident.name));
         cx.expr_call(
@@ -218,8 +220,8 @@ pub(crate) fn expand_test_or_bench(
                             // super::$test_fn(__bench_fn_name)
                             cx.expr_call(
                                 ret_ty_sp,
-                                cx.expr_path(cx.path_ident(sp, fn_.ident)),
-                                thin_vec![cx.expr_name(sp, bencher_param)],
+                                cx.expr_ident(name_sp, fn_.ident),
+                                thin_vec![cx.expr_name(arg_ty_sp, bencher_param)],
                             ),
                         ],
                     ),
@@ -385,11 +387,11 @@ pub(crate) fn expand_test_or_bench(
     if is_stmt {
         vec![
             // Access to libtest under a hygienic name
-            Annotatable::Stmt(Box::new(cx.stmt_item(sp, test_extern))),
+            Annotatable::Stmt(cx.stmt_item(sp, test_extern)),
             // The generated test case
-            Annotatable::Stmt(Box::new(cx.stmt_item(sp, test_const))),
+            Annotatable::Stmt(cx.stmt_item(sp, test_const)),
             // The original item
-            Annotatable::Stmt(Box::new(cx.stmt_item(sp, item))),
+            Annotatable::Stmt(cx.stmt_item(sp, item)),
         ]
     } else {
         vec![
@@ -428,7 +430,7 @@ fn not_testable_error(cx: &ExtCtxt<'_>, is_bench: bool, attr_sp: Span, item: Opt
     err.span_label(attr_sp, format!("the `{name}` attribute causes a function to be run as a test and has no effect on non-functions"));
 
     if !is_bench {
-        err.with_span_suggestion(attr_sp,
+        err.with_span_suggestion_verbose(attr_sp,
             "replace with conditional compilation to make the item only exist when tests are being run",
             "#[cfg(test)]",
             Applicability::MaybeIncorrect).emit();

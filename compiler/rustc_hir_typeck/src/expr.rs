@@ -6,10 +6,11 @@
 //! See [`rustc_hir_analysis::check`] for more context on type checking in general.
 
 use std::borrow::Cow;
+use std::ops::ControlFlow;
 
 use rustc_abi::{FIRST_VARIANT, FieldIdx};
 use rustc_ast as ast;
-use rustc_ast::util::parser::ExprPrecedence;
+use rustc_ast::parser::ExprPrecedence;
 use rustc_attr_ir::find_attr;
 use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::fx::FxHashMap;
@@ -20,18 +21,21 @@ use rustc_errors::{
 };
 use rustc_hir as hir;
 use rustc_hir::def::{DefKind, Res};
+use rustc_hir::def_id::DefId;
 use rustc_hir::{ExprKind, HirId, QPath, is_range_literal};
-use rustc_hir_analysis::diagnostics::NoVariantNamed;
+use rustc_hir_analysis::autoderef::Autoderef;
+use rustc_hir_analysis::check::{InvalidViewError, check_viewed_fields};
+use rustc_hir_analysis::diagnostics::{NoFieldOnType, NoVariantNamed};
 use rustc_hir_analysis::hir_ty_lowering::HirTyLowerer as _;
 use rustc_infer::infer::{self, RegionVariableOrigin};
 use rustc_infer::traits::WellFormedLoc;
 use rustc_infer::traits::query::NoSolution;
-use rustc_middle::ty::adjustment::{Adjust, Adjustment, AllowTwoPhase};
+use rustc_middle::ty::adjustment::{Adjust, Adjustment, AllowTwoPhase, DerefAdjustKind};
 use rustc_middle::ty::error::{ExpectedFound, TypeError};
 use rustc_middle::ty::{self, AdtKind, ConstKind, GenericArgs, Ty, TypeVisitableExt, Unnormalized};
 use rustc_session::diagnostics::feature_err;
 use rustc_span::hygiene::DesugaringKind;
-use rustc_span::{Ident, Span, Spanned, Symbol, bug, kw, span_bug, sym};
+use rustc_span::{Ident, ParentlessSpan, Span, Spanned, Symbol, bug, kw, span_bug, sym};
 use rustc_trait_selection::infer::InferCtxtExt;
 use rustc_trait_selection::traits::{self, ObligationCauseCode, ObligationCtxt};
 use tracing::{debug, instrument, trace};
@@ -42,8 +46,9 @@ use crate::coercion::CoerceMany;
 use crate::diagnostics::{
     AddressOfTemporaryTaken, BaseExpressionDoubleDot, BaseExpressionDoubleDotAddExpr,
     BaseExpressionDoubleDotRemove, CantDereference, DelegationInvalidAdtForReturnWrapping,
-    ExprParenthesesNeeded, FieldMultiplySpecifiedInInitializer, FunctionalRecordUpdateOnNonStruct,
-    NakedAsmOutsideNakedFn, NoFieldOnVariant, ReturnLikeStatementKind, StructExprNonExhaustive,
+    ExprParenthesesNeeded, FieldMultiplySpecifiedInInitializer, FieldNotPartOfView,
+    FunctionalRecordUpdateOnNonStruct, InvalidViewedFieldSet, NakedAsmOutsideNakedFn,
+    NoFieldOnVariant, ReturnLikeStatementKind, StructExprNonExhaustive,
     YieldExprOutsideOfCoroutine,
 };
 use crate::op::contains_let_in_chain;
@@ -402,7 +407,12 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             ExprKind::UnsafeBinderCast(kind, inner_expr, ty) => {
                 self.check_expr_unsafe_binder_cast(expr.span, kind, inner_expr, ty, expected)
             }
+            ExprKind::RawHandle(inner_expr) => self.check_expr_raw_handle(expr, inner_expr),
             ExprKind::Err(guar) => Ty::new_error(tcx, guar),
+
+            ExprKind::ViewProjection(base, fields) => {
+                self.check_expr_view_projection(expr, base, fields)
+            }
         }
     }
 
@@ -437,11 +447,15 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 self.lookup_derefing(expr, oprnd, oprnd_t).unwrap_or_else(|| {
                     let mut err =
                         self.dcx().create_err(CantDereference { span: expr.span, ty: oprnd_t });
-                    let sp = tcx.sess.source_map().start_point(expr.span).with_parent(None);
-                    if let Some(sp) =
+                    let sp = ParentlessSpan::new(tcx.sess.source_map().start_point(expr.span));
+                    if let Some((sp, op)) =
                         tcx.sess.psess.complete_stmt_exprs_before_bin_op_lookalike.borrow().get(&sp)
                     {
-                        err.subdiagnostic(ExprParenthesesNeeded::surrounding(*sp));
+                        err.subdiagnostic(ExprParenthesesNeeded::surrounding(
+                            *sp,
+                            op.article(),
+                            op.name(),
+                        ));
                     }
                     // The operand may be an uncalled function, in which case it is its return type
                     // the user meant to dereference. Only suggest the call when that return type is
@@ -460,7 +474,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 let oprnd_t = self.deeply_resolve_ignoring_regions_with_obligations(oprnd_t);
                 let result = self.check_user_unop(expr, oprnd_t, unop, expected_inner);
                 // If it's builtin, we can reuse the type, this helps inference.
-                if oprnd_t.is_integral() || *oprnd_t.kind() == ty::Bool { oprnd_t } else { result }
+                if oprnd_t.is_integral() || oprnd_t.kind() == ty::Bool { oprnd_t } else { result }
             }
             hir::UnOp::Neg => {
                 let oprnd_t = self.deeply_resolve_ignoring_regions_with_obligations(oprnd_t);
@@ -486,9 +500,9 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                         // Places may legitimately have unsized types.
                         // For example, dereferences of a wide pointer and
                         // the last field of a struct can be unsized.
-                        ExpectHasType(*ty)
+                        ExpectHasType(ty)
                     } else {
-                        Expectation::rvalue_hint(self, *ty)
+                        Expectation::rvalue_hint(self, ty)
                     }
                 }
                 _ => NoExpectation,
@@ -502,7 +516,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
 
         match kind {
             hir::BorrowKind::Raw => {
-                self.check_named_place_expr(oprnd);
+                let _ = self.check_named_place_expr(oprnd);
                 Ty::new_ptr(self.tcx, ty, mutbl)
             }
             hir::BorrowKind::Ref | hir::BorrowKind::Pin => {
@@ -535,7 +549,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
     /// * Contains a dereference
     /// Note that the adjustments for the children of `expr` should already
     /// have been resolved.
-    fn check_named_place_expr(&self, oprnd: &'tcx hir::Expr<'tcx>) {
+    fn check_named_place_expr(&self, oprnd: &'tcx hir::Expr<'tcx>) -> Result<(), ErrorGuaranteed> {
         let is_named = oprnd.is_place_expr(|base| {
             // Allow raw borrows if there are any deref adjustments.
             //
@@ -555,7 +569,232 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 .is_some_and(|x| x.iter().any(|adj| matches!(adj.kind, Adjust::Deref(_))))
         });
         if !is_named {
-            self.dcx().emit_err(AddressOfTemporaryTaken { span: oprnd.span });
+            Err(self.dcx().emit_err(AddressOfTemporaryTaken { span: oprnd.span }))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn check_expr_raw_handle(
+        &self,
+        expr: &'tcx hir::Expr<'tcx>,
+        pe: &'tcx hir::PlaceExpr<'tcx>,
+    ) -> Ty<'tcx> {
+        let root_ty = self.check_qpath(&pe.path, expr.hir_id, pe.path_span, None, None);
+        let root_ty = self.deeply_resolve_ignoring_regions(root_ty);
+        let mut data =
+            ty::RawHandleData { root_ty, mutability: hir::Mutability::Not, fields: Vec::new() };
+        let ty = self.check_raw_handle_inner(expr, pe, &mut data);
+        self.typeck_results.borrow_mut().raw_handle_data_mut().insert(expr.hir_id, data);
+        ty
+    }
+
+    fn check_raw_handle_inner(
+        &self,
+        expr: &'tcx hir::Expr<'tcx>,
+        pe: &'tcx hir::PlaceExpr<'tcx>,
+        data: &mut ty::RawHandleData<'tcx>,
+    ) -> Ty<'tcx> {
+        let tcx = self.tcx;
+        let root_ty = data.root_ty;
+        if let Err(guar) = root_ty.error_reported() {
+            return Ty::new_error(tcx, guar);
+        }
+
+        let res = self.typeck_results.borrow().qpath_res(&pe.path, expr.hir_id);
+        data.mutability = match res {
+            // Only a `static mut` is a mutable place on its own.
+            Res::Def(DefKind::Static { mutability, .. }, _) => mutability,
+            // `let (mut a, b)` and `fn foo(mut a: _, b: _)` produce the same bindings,
+            // so the `mut` of this one binding decides.
+            Res::Local(hir_id) => match tcx.hir_node(hir_id).expect_pat().kind {
+                hir::PatKind::Binding(hir::BindingMode(_, hir::Mutability::Mut), ..) => {
+                    hir::Mutability::Mut
+                }
+                _ => hir::Mutability::Not,
+            },
+            Res::Err => {
+                let err_ty = Ty::new_misc_error(tcx);
+                data.root_ty = err_ty;
+                return err_ty;
+            }
+            _ => {
+                let guar = self.dcx().emit_err(AddressOfTemporaryTaken { span: pe.path_span });
+                return Ty::new_error(tcx, guar);
+            }
+        };
+
+        let mut handle_ty = Ty::new_adt(
+            tcx,
+            tcx.adt_def(tcx.require_lang_item(LangItem::LocalHandle, pe.path_span)),
+            tcx.mk_args(&[root_ty.into()]),
+        );
+        let mut cur_ty = root_ty;
+        let mut prev_span = pe.path_span;
+
+        for proj in pe.projections {
+            match *proj {
+                hir::PlaceExprKind::Deref(span) => {
+                    let base_ty = self.structurally_resolve_type(span, cur_ty);
+                    if let Err(guar) = base_ty.error_reported() {
+                        return Ty::new_error(tcx, guar);
+                    }
+                    let Some(deref_ty) = base_ty.builtin_deref(true) else {
+                        let guar = self.dcx().emit_err(CantDereference { span, ty: base_ty });
+                        return Ty::new_error(tcx, guar);
+                    };
+                    cur_ty = self.deeply_resolve_ignoring_regions(deref_ty);
+                    handle_ty = self.normalize_raw_handle_step(
+                        span,
+                        LangItem::DerefPlacePointeeHandle,
+                        &[handle_ty.into()],
+                    );
+                    prev_span = span;
+                }
+                hir::PlaceExprKind::Field(field, span) => {
+                    let base_ty = self.structurally_resolve_type(prev_span, cur_ty);
+                    let resolved = match self.resolve_autoderef_field(
+                        expr.hir_id,
+                        span,
+                        prev_span,
+                        base_ty,
+                        field,
+                    ) {
+                        Ok(res) => res,
+                        Err(FieldLookupError::ErrorReported(err_ty)) => return err_ty,
+                        Err(FieldLookupError::Private(private)) => {
+                            data.fields.push(ty::RawHandleField {
+                                adjusted_base_ty: private.adjusted_base_ty,
+                                field_idx: private.field_idx,
+                                autoderefs: private.adjustments.len() as u32,
+                            });
+                            let guar = self.private_field_err(field, private.adt_did).emit_err();
+                            return Ty::new_error(tcx, guar);
+                        }
+                        Err(FieldLookupError::NotFound) => {
+                            let mut err = self.dcx().create_err(NoFieldOnType {
+                                span: field.span,
+                                ty: base_ty,
+                                field,
+                            });
+                            if base_ty.references_error() {
+                                err.downgrade_to_delayed_bug();
+                            }
+                            let guar = err.emit_err();
+                            return Ty::new_error(tcx, guar);
+                        }
+                    };
+
+                    let mut step_ty = base_ty;
+                    for adj in &resolved.adjustments {
+                        match adj.kind {
+                            Adjust::Deref(DerefAdjustKind::Overloaded(overloaded_deref)) => {
+                                self.enforce_context_effects(
+                                    None,
+                                    prev_span,
+                                    overloaded_deref.method_call(tcx),
+                                    tcx.mk_args(&[step_ty.into()]),
+                                );
+                            }
+                            Adjust::Deref(DerefAdjustKind::Builtin | DerefAdjustKind::Pin) => {}
+                            _ => bug!("field projections don't know how to lower {adj:?} yet"),
+                        }
+                        step_ty = adj.target;
+                    }
+
+                    let adjusted_base_ty =
+                        self.structurally_resolve_type(span, resolved.adjusted_base_ty);
+                    data.fields.push(ty::RawHandleField {
+                        adjusted_base_ty,
+                        field_idx: resolved.field_idx,
+                        autoderefs: resolved.adjustments.len() as u32,
+                    });
+
+                    for _ in 0..resolved.adjustments.len() {
+                        handle_ty = self.normalize_raw_handle_step(
+                            prev_span,
+                            LangItem::DerefPlacePointeeHandle,
+                            &[handle_ty.into()],
+                        );
+                        if handle_ty.error_reported().is_err() {
+                            return handle_ty;
+                        }
+                    }
+
+                    let subplace_ty = Ty::new_field_representing_type(
+                        tcx,
+                        adjusted_base_ty,
+                        FIRST_VARIANT,
+                        resolved.field_idx,
+                    );
+                    handle_ty = self.normalize_raw_handle_step(
+                        span,
+                        LangItem::ProjectPlaceProjected,
+                        &[handle_ty.into(), subplace_ty.into()],
+                    );
+                    cur_ty = self.deeply_resolve_ignoring_regions(resolved.field_ty);
+                    prev_span = span;
+                }
+            }
+            if handle_ty.error_reported().is_err() {
+                return handle_ty;
+            }
+        }
+
+        handle_ty
+    }
+
+    fn normalize_raw_handle_step(
+        &self,
+        span: Span,
+        lang_item: LangItem,
+        args: &[ty::GenericArg<'tcx>],
+    ) -> Ty<'tcx> {
+        let tcx = self.tcx;
+        self.normalize(
+            span,
+            ty::Unnormalized::new_wip(Ty::new_projection_from_args(
+                tcx,
+                ty::IsRigid::No,
+                tcx.require_lang_item(lang_item, span),
+                tcx.mk_args(args),
+            )),
+        )
+    }
+
+    fn check_qpath(
+        &self,
+        qpath: &'tcx hir::QPath<'tcx>,
+        hir_id: HirId,
+        span: Span,
+        expr: Option<&'tcx hir::Expr<'tcx>>,
+        call_expr_and_args: Option<(&'tcx hir::Expr<'tcx>, &'tcx [hir::Expr<'tcx>])>,
+    ) -> Ty<'tcx> {
+        let (res, opt_ty, segs) = self.resolve_ty_and_res_fully_qualified_call(qpath, hir_id, span);
+        match res {
+            Res::Err => {
+                self.suggest_assoc_method_call(segs);
+                let e =
+                    self.dcx().span_delayed_bug(qpath.span(), "`Res::Err` but no error emitted");
+                Ty::new_error(self.tcx, e)
+            }
+            Res::Def(DefKind::Variant, _) => {
+                let e =
+                    self.report_unexpected_variant_res(res, expr, &[], qpath, span, E0533, "value");
+                Ty::new_error(self.tcx, e)
+            }
+            _ => {
+                self.instantiate_value_path(
+                    segs,
+                    opt_ty,
+                    res,
+                    call_expr_and_args.map_or(span, |(e, _)| e.span),
+                    span,
+                    hir_id,
+                    call_expr_and_args.map(|(_, args)| args),
+                )
+                .0
+            }
         }
     }
 
@@ -605,42 +844,9 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             }
         }
 
-        let (res, opt_ty, segs) =
-            self.resolve_ty_and_res_fully_qualified_call(qpath, expr.hir_id, expr.span);
-        let ty = match res {
-            Res::Err => {
-                self.suggest_assoc_method_call(segs);
-                let e =
-                    self.dcx().span_delayed_bug(qpath.span(), "`Res::Err` but no error emitted");
-                Ty::new_error(tcx, e)
-            }
-            Res::Def(DefKind::Variant, _) => {
-                let e = self.report_unexpected_variant_res(
-                    res,
-                    Some(expr),
-                    &[],
-                    qpath,
-                    expr.span,
-                    E0533,
-                    "value",
-                );
-                Ty::new_error(tcx, e)
-            }
-            _ => {
-                self.instantiate_value_path(
-                    segs,
-                    opt_ty,
-                    res,
-                    call_expr_and_args.map_or(expr.span, |(e, _)| e.span),
-                    expr.span,
-                    expr.hir_id,
-                    call_expr_and_args.map(|(_, args)| args),
-                )
-                .0
-            }
-        };
+        let ty = self.check_qpath(qpath, expr.hir_id, expr.span, Some(expr), call_expr_and_args);
 
-        if let ty::FnDef(did, args) = *ty.kind() {
+        if let ty::FnDef(did, args) = ty.kind() {
             let fn_sig = ty.fn_sig(tcx);
 
             if tcx.is_rustc_intrinsic(did, sym::transmute) {
@@ -1561,7 +1767,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 };
 
                 let binder_ty = self.structurally_resolve_type(inner_expr.span, binder_ty);
-                let hint_ty = match *binder_ty.kind() {
+                let hint_ty = match binder_ty.kind() {
                     ty::UnsafeBinder(binder) => self.instantiate_binder_with_fresh_vars(
                         inner_expr.span,
                         infer::BoundRegionConversionTime::HigherRankedType,
@@ -1598,7 +1804,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 // Unwrap the binder. This will be ambiguous if it's an infer var, and will error
                 // if it's not an unsafe binder.
                 let binder_ty = self.structurally_resolve_type(inner_expr.span, binder_ty);
-                match *binder_ty.kind() {
+                match binder_ty.kind() {
                     ty::UnsafeBinder(binder) => self.instantiate_binder_with_fresh_vars(
                         inner_expr.span,
                         infer::BoundRegionConversionTime::HigherRankedType,
@@ -1858,7 +2064,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                 let ocx = ObligationCtxt::new(self);
                 ocx.sup(&self.misc(path_span), self.param_env, expected, adt_ty)?;
                 if !ocx.try_evaluate_obligations().no_errors() {
-                    return Err(TypeError::Mismatch);
+                    return Err(TypeError::Misc);
                 }
                 Ok(self.deeply_resolve_ignoring_regions(adt_ty))
             })
@@ -1927,7 +2133,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                             tcx.check_stability(v_field.did, Some(field.hir_id), field.span, None);
                         }
 
-                        Ok(self.field_ty(field.span, v_field, *args))
+                        Ok(self.field_ty(field.span, v_field, args))
                     } else {
                         error_happened = true;
                         let guar = if let Some(prev_span) = seen_fields.get(&ident) {
@@ -1969,7 +2175,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             if let Err(diag) = diag {
                 if idx == hir_fields.len() - 1 {
                     if remaining_fields.is_empty() {
-                        self.suggest_fru_from_range_and_emit(field, variant, *args, diag);
+                        self.suggest_fru_from_range_and_emit(field, variant, args, diag);
                     } else {
                         diag.stash(field.span, StashKey::MaybeFruTypo);
                     }
@@ -2077,12 +2283,12 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     ty::Adt(adt, args) if adt.is_struct() => variant
                         .fields
                         .iter()
-                        .map(|f| self.normalize(span, f.ty(self.tcx, *args)))
+                        .map(|f| self.normalize(span, f.ty(self.tcx, args)))
                         .collect(),
                     ty::Adt(adt, args) if adt.is_enum() => variant
                         .fields
                         .iter()
-                        .map(|f| self.normalize(span, f.ty(self.tcx, *args)))
+                        .map(|f| self.normalize(span, f.ty(self.tcx, args)))
                         .collect(),
                     _ => {
                         self.dcx().emit_err(FunctionalRecordUpdateOnNonStruct { span });
@@ -2117,7 +2323,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                                 let ident =
                                     self.tcx.adjust_ident(f.ident(self.tcx), variant.def_id);
                                 if let Some(_) = remaining_fields.remove(&ident) {
-                                    let target_ty = self.field_ty(base_expr.span, f, *args);
+                                    let target_ty = self.field_ty(base_expr.span, f, args);
                                     let cause = self.misc(base_expr.span);
                                     if let Err(diag) =
                                         self.demand_suptype_diag(cause.span, target_ty, fru_ty)
@@ -2146,7 +2352,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                         // `MyStruct<'a, _, F2, C>`, as opposed to just `_`...
                         // This is important to allow coercions to happen in
                         // `other_struct` itself. See `coerce-in-base-expr.rs`.
-                        let fresh_base_ty = Ty::new_adt(self.tcx, *adt, fresh_args);
+                        let fresh_base_ty = Ty::new_adt(self.tcx, adt, fresh_args);
                         self.check_expr_has_type_or_error(
                             base_expr,
                             self.deeply_resolve_ignoring_regions(fresh_base_ty),
@@ -2180,7 +2386,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                         ty::Adt(adt, args) if adt.is_struct() => variant
                             .fields
                             .iter()
-                            .map(|f| self.normalize(expr.span, f.ty(self.tcx, *args)))
+                            .map(|f| self.normalize(expr.span, f.ty(self.tcx, args)))
                             .collect(),
                         _ => {
                             self.dcx().emit_err(FunctionalRecordUpdateOnNonStruct {
@@ -2237,7 +2443,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                             remaining_fields,
                             variant,
                             hir_fields,
-                            *args,
+                            args,
                         );
                     }
                 }
@@ -2275,6 +2481,65 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
             .collect()
     }
 
+    /// Checks `view_projection!()`. Returns the type of the returned object.
+    ///
+    /// ```ignore (illustrative)
+    /// view_projection!(my_struct.{ a, b })
+    /// ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expr
+    ///                  ^^^^^^^^^           base
+    ///                              ^^^^    fields
+    /// ```
+    fn check_expr_view_projection(
+        &self,
+        expr: &'tcx hir::Expr<'tcx>,
+        base: &'tcx hir::Expr<'tcx>,
+        fields: &[Ident],
+    ) -> Ty<'tcx> {
+        let base_ty = self.check_expr(base);
+
+        let mut autoderef = self.autoderef(expr.span, base_ty);
+        while let Some((deref_base_ty, _)) = autoderef.next() {
+            let (base_def, args, fields) = match check_viewed_fields(
+                self.tcx,
+                expr.hir_id,
+                deref_base_ty,
+                fields,
+                expr.span,
+            ) {
+                Ok((def, args, fields)) => (def, args, fields),
+                Err(InvalidViewError::DefHasErrors(guar)) => {
+                    // We don't want to skip types that have errors in them, as
+                    // we could mistakenly select the incorrect type instead and
+                    // emit unrelated errors.
+                    return Ty::new_error(self.tcx, guar);
+                }
+                Err(_) => continue,
+            };
+
+            let adjustments = self.adjust_steps(&autoderef);
+            self.apply_adjustments(base, adjustments);
+
+            return Ty::new_view(self.tcx, base_def, args, fields);
+        }
+
+        // we have not found a deref step that has all the fields listed in `fields`. that's an
+        // error.
+
+        // FIXME(scrabsha): this is mostly suboptimal. ultimately we want to customize the
+        // diagnostic for common patterns. ottomh:
+        //
+        // - all the fields are part of a deref step but they are not part of the same deref step
+        // - one or more field belongs to none of the deref steps
+        let guar = self.dcx().emit_err(InvalidViewedFieldSet {
+            fields: fields.to_vec().into(),
+            ty: base_ty,
+            span: expr.span,
+            base_span: base.span,
+            fields_plural: pluralize!(fields.len()),
+        });
+        Ty::new_error(self.tcx(), guar)
+    }
+
     /// Find the position of a field named `ident` in `base_def`, accounting for unnammed fields.
     /// Return whether such a field has been found. The path to it is stored in `nested_fields`.
     /// `ident` must have been adjusted beforehand.
@@ -2296,6 +2561,82 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         }
 
         None
+    }
+}
+
+struct ResolvedField<'tcx> {
+    field_ty: Ty<'tcx>,
+    adjusted_base_ty: Ty<'tcx>,
+    field_idx: FieldIdx,
+    adjustments: Vec<Adjustment<'tcx>>,
+}
+
+struct PrivateField<'tcx> {
+    adjustments: Vec<Adjustment<'tcx>>,
+    adjusted_base_ty: Ty<'tcx>,
+    field_idx: FieldIdx,
+    adt_did: DefId,
+}
+
+enum FieldLookupError<'tcx> {
+    ErrorReported(Ty<'tcx>),
+    Private(PrivateField<'tcx>),
+    NotFound,
+}
+
+impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
+    fn resolve_autoderef_field(
+        &self,
+        expr_hir_id: HirId,
+        expr_span: Span,
+        base_span: Span,
+        base_ty: Ty<'tcx>,
+        field: Ident,
+    ) -> Result<ResolvedField<'tcx>, FieldLookupError<'tcx>> {
+        // Whether we are trying to access a private field. Used for error reporting.
+        let mut private_candidate = None;
+
+        // Field expressions automatically deref
+        let mut autoderef = self.autoderef(expr_span, base_ty);
+        while let Some((deref_base_ty, _)) = autoderef.next() {
+            debug!("deref_base_ty: {:?}", deref_base_ty);
+            match self.check_field_access_for_deref_step(
+                expr_hir_id,
+                expr_span,
+                base_span,
+                field,
+                &autoderef,
+                deref_base_ty,
+                base_ty,
+            ) {
+                ControlFlow::Continue(private_candidate_) => {
+                    private_candidate = private_candidate.xor(private_candidate_);
+                }
+                ControlFlow::Break(res) => {
+                    self.register_predicates(autoderef.into_obligations());
+                    return res.map_err(|guar| {
+                        FieldLookupError::ErrorReported(Ty::new_error(self.tcx, guar))
+                    });
+                }
+            }
+        }
+        // We failed to check the expression, report an error.
+
+        // Emits an error if we deref an infer variable, like calling `.field` on a base type
+        // of `&_`. We can also use this to suppress unnecessary "missing field" errors that
+        // will follow ambiguity errors.
+        let final_ty = self.structurally_resolve_type(autoderef.span(), autoderef.final_ty());
+        if let ty::Error(_) = final_ty.kind() {
+            return Err(FieldLookupError::ErrorReported(final_ty));
+        }
+
+        if let Some(private) = private_candidate {
+            // (#90483) apply adjustments to avoid ExprUseVisitor from
+            // creating erroneous projection.
+            return Err(FieldLookupError::Private(private));
+        }
+
+        Err(FieldLookupError::NotFound)
     }
 
     /// Check field access expressions, this works for both structs and tuples.
@@ -2319,79 +2660,25 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         let base_ty = self.check_expr(base);
         let base_ty = self.structurally_resolve_type(base.span, base_ty);
 
-        // Whether we are trying to access a private field. Used for error reporting.
-        let mut private_candidate = None;
-
-        // Field expressions automatically deref
-        let mut autoderef = self.autoderef(expr.span, base_ty);
-        while let Some((deref_base_ty, _)) = autoderef.next() {
-            debug!("deref_base_ty: {:?}", deref_base_ty);
-            match deref_base_ty.kind() {
-                ty::Adt(base_def, args) if !base_def.is_enum() => {
-                    debug!("struct named {:?}", deref_base_ty);
-                    // we don't care to report errors for a struct if the struct itself is tainted
-                    if let Err(guar) = base_def.non_enum_variant().has_errors() {
-                        return Ty::new_error(self.tcx(), guar);
-                    }
-
-                    let (ident, def_scope) =
-                        self.tcx.adjust_ident_and_get_scope(field, base_def.did(), self.mod_id);
-
-                    if let Some((idx, field)) = self.find_adt_field(*base_def, ident) {
-                        self.write_field_index(expr.hir_id, idx);
-
-                        let adjustments = self.adjust_steps(&autoderef);
-                        if field.vis.is_accessible_from(def_scope, self.tcx) {
-                            self.apply_adjustments(base, adjustments);
-                            self.register_predicates(autoderef.into_obligations());
-
-                            self.tcx.check_stability(field.did, Some(expr.hir_id), expr.span, None);
-                            return self.field_ty(expr.span, field, *args);
-                        }
-
-                        // The field is not accessible, fall through to error reporting.
-                        private_candidate = Some((adjustments, base_def.did()));
-                    }
-                }
-                ty::Tuple(tys) => {
-                    if let Ok(index) = field.as_str().parse::<usize>() {
-                        if field.name == sym::integer(index) {
-                            if let Some(&field_ty) = tys.get(index) {
-                                let adjustments = self.adjust_steps(&autoderef);
-                                self.apply_adjustments(base, adjustments);
-                                self.register_predicates(autoderef.into_obligations());
-
-                                self.write_field_index(expr.hir_id, FieldIdx::from_usize(index));
-                                return field_ty;
-                            }
-                        }
-                    }
-                }
-                _ => {}
+        match self.resolve_autoderef_field(expr.hir_id, expr.span, base.span, base_ty, field) {
+            Ok(res) => {
+                self.apply_adjustments(base, res.adjustments);
+                self.write_field_index(expr.hir_id, res.field_idx);
+                return res.field_ty;
             }
-        }
-        // We failed to check the expression, report an error.
-
-        // Emits an error if we deref an infer variable, like calling `.field` on a base type
-        // of `&_`. We can also use this to suppress unnecessary "missing field" errors that
-        // will follow ambiguity errors.
-        let final_ty = self.structurally_resolve_type(autoderef.span(), autoderef.final_ty());
-        if let ty::Error(_) = final_ty.kind() {
-            return final_ty;
-        }
-
-        if let Some((adjustments, did)) = private_candidate {
-            // (#90483) apply adjustments to avoid ExprUseVisitor from
-            // creating erroneous projection.
-            self.apply_adjustments(base, adjustments);
-            let guar = self.ban_private_field_access(
-                expr,
-                base_ty,
-                field,
-                did,
-                expected.only_has_type(self),
-            );
-            return Ty::new_error(self.tcx(), guar);
+            Err(FieldLookupError::ErrorReported(err_ty)) => return err_ty,
+            Err(FieldLookupError::Private(private)) => {
+                self.apply_adjustments(base, private.adjustments);
+                let guar = self.ban_private_field_access(
+                    expr,
+                    base_ty,
+                    field,
+                    private.adt_did,
+                    expected.only_has_type(self),
+                );
+                return Ty::new_error(self.tcx, guar);
+            }
+            Err(FieldLookupError::NotFound) => {}
         }
 
         let guar = if self.method_exists_for_diagnostic(
@@ -2480,6 +2767,93 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         Ty::new_error(self.tcx(), guar)
     }
 
+    fn check_field_access_for_deref_step(
+        &self,
+        expr_hir_id: HirId,
+        expr_span: Span,
+        base_span: Span,
+        field: Ident,
+        autoderef: &Autoderef<'_, 'tcx>,
+        deref_base_ty: Ty<'tcx>,
+        base_ty: Ty<'tcx>,
+    ) -> ControlFlow<Result<ResolvedField<'tcx>, ErrorGuaranteed>, Option<PrivateField<'tcx>>> {
+        let tcx = self.tcx;
+        let (base_def, args, view_fields) = match deref_base_ty.kind() {
+            ty::Adt(base_def, args) if !base_def.is_enum() => (base_def, args, None),
+            ty::View(base_def, args, fields) if !base_def.is_enum() => {
+                (base_def, args, Some(fields))
+            }
+            ty::Tuple(tys) => {
+                let Ok(index) = field.as_str().parse::<usize>() else {
+                    return ControlFlow::Continue(None);
+                };
+                if field.name != sym::integer(index) {
+                    return ControlFlow::Continue(None);
+                }
+                let Some(&field_ty) = tys.get(index) else {
+                    return ControlFlow::Continue(None);
+                };
+                return ControlFlow::Break(Ok(ResolvedField {
+                    field_ty,
+                    adjusted_base_ty: deref_base_ty,
+                    field_idx: FieldIdx::from_usize(index),
+                    adjustments: self.adjust_steps(autoderef),
+                }));
+            }
+            _ => return ControlFlow::Continue(None),
+        };
+
+        debug!("struct named {:?}", deref_base_ty);
+        // we don't care to report errors for a struct if the struct itself is tainted
+        if let Err(guar) = base_def.non_enum_variant().has_errors() {
+            return ControlFlow::Break(Err(guar));
+        }
+
+        let adt_did = base_def.did();
+        let (ident, def_scope) = tcx.adjust_ident_and_get_scope(field, adt_did, self.mod_id);
+
+        let Some((field_idx, field_def)) = self.find_adt_field(base_def, ident) else {
+            return ControlFlow::Continue(None);
+        };
+
+        if !field_def.vis.is_accessible_from(def_scope, tcx) {
+            // The field is not accessible, fall through to error reporting.
+            return ControlFlow::Continue(Some(PrivateField {
+                adjustments: self.adjust_steps(autoderef),
+                adjusted_base_ty: deref_base_ty,
+                field_idx,
+                adt_did,
+            }));
+        }
+
+        tcx.check_stability(field_def.did, Some(expr_hir_id), expr_span, None);
+        let field_ty = self.field_ty(expr_span, field_def, args);
+
+        if let Some(fields) = view_fields {
+            let field_part_of_view =
+                fields.encoded_field_set(tcx).any(|field| field.field_idx == field_idx);
+
+            if !field_part_of_view {
+                let fields = fields.encoded_field_set(tcx).map(|field| field.name).collect();
+                let guar = tcx.dcx().emit_err(FieldNotPartOfView {
+                    field: field.name,
+                    span: field.span,
+                    fields,
+                    note: base_span,
+                    ty: base_ty,
+                });
+                return ControlFlow::Break(Err(guar));
+            }
+        }
+
+        ControlFlow::Break(Ok(ResolvedField {
+            field_ty,
+            adjusted_base_ty: deref_base_ty,
+            field_idx,
+            adjustments: self.adjust_steps(autoderef),
+        }))
+    }
+
     fn check_expr_index(
         &self,
         base: &'tcx hir::Expr<'tcx>,
@@ -2526,19 +2900,21 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                     );
                     // Try to give some advice about indexing tuples.
                     if let ty::Tuple(types) = base_t.kind() {
-                        err.help(
-                            "tuples are indexed with a dot and a literal index: `tuple.0`, `tuple.1`, etc.",
-                        );
                         // If index is an unsuffixed integer, show the fixed expression:
                         if let ExprKind::Lit(lit) = idx.kind
                             && let ast::LitKind::Int(i, ast::LitIntType::Unsuffixed) = lit.node
                             && i.get() < types.len().try_into().expect("tuple length fits in u128")
                         {
-                            err.span_suggestion(
+                            err.span_suggestion_verbose(
                                 brackets_span,
-                                format!("to access tuple element `{i}`, use"),
+                                "tuples are indexed with a dot and a literal index",
                                 format!(".{i}"),
                                 Applicability::MachineApplicable,
+                            );
+                        } else {
+                            err.help(
+                                "tuples are indexed with a dot and a literal index: \
+                                 `tuple.0`, `tuple.1`, etc.",
                             );
                         }
                     }
@@ -2580,9 +2956,13 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         let index_trait_output_def_id = self.tcx.get_diagnostic_item(sym::IndexOutput)?;
 
         let mut relevant_impls = vec![];
-        self.tcx.for_each_relevant_impl(index_trait_def_id, base_ty, |impl_def_id| {
-            relevant_impls.push(impl_def_id);
-        });
+        self.tcx.for_each_impl_reject_via_simplified_self_ty(
+            index_trait_def_id,
+            base_ty,
+            |impl_def_id| {
+                relevant_impls.push(impl_def_id);
+            },
+        );
         let [impl_def_id] = relevant_impls[..] else {
             // Only report unsatisfied impl predicates if there's one impl
             return None;
@@ -2707,7 +3087,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
         // function.
         if is_input {
             let ty = self.structurally_resolve_type(expr.span, ty);
-            match *ty.kind() {
+            match ty.kind() {
                 ty::FnDef(..) => {
                     let fnptr_ty = Ty::new_fn_ptr(self.tcx, ty.fn_sig(self.tcx));
                     self.demand_coerce(expr, ty, fnptr_ty, None, AllowTwoPhase::No);
@@ -2876,7 +3256,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                         break;
                     };
 
-                    let field_ty = self.field_ty(expr.span, field, *args);
+                    let field_ty = self.field_ty(expr.span, field, args);
 
                     // Enums are anyway always sized. But just to safeguard against future
                     // language extensions, let's double-check.
@@ -2915,7 +3295,7 @@ impl<'a, 'tcx> FnCtxt<'a, 'tcx> {
                         .iter_enumerated()
                         .find(|(_, f)| f.ident(self.tcx).normalize_to_macros_2_0() == ident)
                     {
-                        let field_ty = self.field_ty(expr.span, field, *args);
+                        let field_ty = self.field_ty(expr.span, field, args);
 
                         if self.tcx.features().offset_of_slice() {
                             self.require_type_has_static_alignment(field_ty, expr.span);

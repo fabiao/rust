@@ -41,7 +41,7 @@ declare_lint! {
     /// as they are statically verified by the borrow-checker to never dangle.
     pub DANGLING_POINTERS_FROM_TEMPORARIES,
     Warn,
-    "detects getting a pointer from a temporary"
+    "detects getting a pointer from a temporary",
 }
 
 declare_lint! {
@@ -71,7 +71,7 @@ declare_lint! {
     /// as they are statically verified by the borrow-checker to never dangle.
     pub DANGLING_POINTERS_FROM_LOCALS,
     Warn,
-    "detects returning a pointer from a local variable"
+    "detects returning a pointer from a local variable",
 }
 
 /// FIXME: false negatives (i.e. the lint is not emitted when it should be)
@@ -116,7 +116,7 @@ impl<'tcx> LateLintPass<'tcx> for DanglingPointers {
 
             // verify that we have a pointer type
             let inner_ty = match ty.kind() {
-                ty::RawPtr(inner_ty, _) => *inner_ty,
+                ty::RawPtr(inner_ty, _) => inner_ty,
                 _ => return,
             };
 
@@ -142,7 +142,7 @@ impl<'tcx> LateLintPass<'tcx> for DanglingPointers {
 
                 // analyze implicit return expression
                 if let ExprKind::Block(block, None) = &body.value.kind
-                    && let innermost_block = block.innermost_block()
+                    && let innermost_block = block.innermost_block_for_suggestion()
                     && let Some(expr) = innermost_block.expr
                 {
                     lint_addr_of_local(cx, dcx, expr);
@@ -320,7 +320,10 @@ fn is_temporary_rvalue(expr: &Expr<'_>) -> bool {
         ExprKind::Assign(..) | ExprKind::AssignOp(..) | ExprKind::Yield(..) => false,
 
         // Compiler-magic macros
-        ExprKind::AddrOf(..) | ExprKind::OffsetOf(..) | ExprKind::InlineAsm(..) => false,
+        ExprKind::AddrOf(..)
+        | ExprKind::OffsetOf(..)
+        | ExprKind::RawHandle(..)
+        | ExprKind::InlineAsm(..) => false,
 
         // We are not interested in these
         ExprKind::Cast(..)
@@ -333,6 +336,9 @@ fn is_temporary_rvalue(expr: &Expr<'_>) -> bool {
 
         // Not applicable
         ExprKind::Type(..) | ExprKind::Err(..) => false,
+
+        // FIXME(scrabsha):
+        ExprKind::ViewProjection(..) => unimplemented!(),
     }
 }
 

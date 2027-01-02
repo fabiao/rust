@@ -134,7 +134,7 @@ pub fn compute_applicable_impls_for_diagnostics<'tcx>(
 
     let mut ambiguities = Vec::new();
 
-    tcx.for_each_relevant_impl(
+    tcx.for_each_impl_reject_via_simplified_self_ty(
         obligation.predicate.def_id(),
         obligation.predicate.skip_binder().trait_ref.self_ty(),
         |impl_def_id| {
@@ -157,7 +157,7 @@ pub fn compute_applicable_impls_for_diagnostics<'tcx>(
         {
             let kind = clause.kind();
             if let ty::ClauseKind::Trait(trait_pred) = kind.skip_binder()
-                && param_env_candidate_may_apply(kind.rebind(trait_pred))
+                && infcx.probe(|_| param_env_candidate_may_apply(kind.rebind(trait_pred)))
             {
                 if kind.rebind(trait_pred.trait_ref)
                     == ty::Binder::dummy(ty::TraitRef::identity(tcx, trait_pred.def_id()))
@@ -197,7 +197,9 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             }
             ty::PredicateKind::Clause(ty::ClauseKind::ConstArgHasType(ct, _)) => Some(ct.into()),
             ty::PredicateKind::Subtype(data) => Some(data.a.into()),
-            ty::PredicateKind::NormalizesTo(data) if data.term.is_infer() => Some(data.term),
+            ty::PredicateKind::SelectAssocCandidate(data) if data.term.is_infer() => {
+                Some(data.term)
+            }
             _ => None,
         }
     }
@@ -654,7 +656,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                     true,
                 ),
 
-            ty::PredicateKind::NormalizesTo(ty::NormalizesTo { alias, term })
+            ty::PredicateKind::SelectAssocCandidate(ty::SelectAssocCandidate { alias, term })
                 if term.is_infer() =>
             {
                 if let Some(e) = self.tainted_by_errors() {
@@ -677,10 +679,17 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                 }
 
                 if self.tcx.features().staged_api() {
-                    self.dcx().struct_span_err(
+                    let mut err = self.dcx().struct_span_err(
                         span,
-                        format!("unstable feature `{sym}` is used without being enabled."),
-                    ).with_help(format!("The feature can be enabled by marking the current item with `#[unstable_feature_bound({sym})]`"))
+                        format!("unstable feature `{sym}` is used without being enabled"),
+                    );
+                    if self.tcx.sess.is_nightly_build() {
+                        err.help(format!(
+                            "the feature can be enabled by marking the current item with \
+                             `#[unstable_feature_bound({sym})]`"
+                        ));
+                    }
+                    err
                 } else {
                     feature_err_unstable_feature_bound(
                         &self.tcx.sess,
@@ -828,7 +837,13 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
         let mut spans = vec![];
         let mut crates = vec![];
         let mut post = vec![];
-        let mut has_param_env = false;
+        let descr = if ambiguities.iter().all(|a| matches!(a, CandidateSource::DefId(_))) {
+            "`impl`s"
+        } else if ambiguities.iter().all(|a| matches!(a, CandidateSource::ParamEnv(_))) {
+            "`where` clauses"
+        } else {
+            "`impl`s and `where` clauses"
+        };
         for ambiguity in ambiguities {
             match ambiguity {
                 CandidateSource::DefId(impl_def_id) => match self.tcx.span_of_impl(*impl_def_id) {
@@ -841,7 +856,6 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
                     }
                 },
                 CandidateSource::ParamEnv(span) => {
-                    has_param_env = true;
                     spans.push(*span);
                 }
             }
@@ -867,11 +881,7 @@ impl<'a, 'tcx> TypeErrCtxt<'a, 'tcx> {
             return;
         }
 
-        let msg = format!(
-            "multiple `impl`s{} satisfying `{}` found",
-            if has_param_env { " or `where` clauses" } else { "" },
-            predicate
-        );
+        let msg = format!("multiple {descr} satisfying `{}` found", predicate);
         let post = if post.len() > 1 || (post.len() == 1 && post[0].contains('\n')) {
             format!(":\n{}", post.iter().map(|p| format!("- {p}")).collect::<Vec<_>>().join("\n"))
         } else if post.len() == 1 {

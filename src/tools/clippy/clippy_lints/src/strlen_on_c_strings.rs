@@ -7,7 +7,7 @@ use clippy_utils::visitors::is_expr_unsafe;
 use clippy_utils::{match_libc_symbol, sym};
 use rustc_attr_ir::lang_items::LangItem;
 use rustc_errors::Applicability;
-use rustc_hir::{Block, BlockCheckMode, Expr, ExprKind, Node, UnsafeSource};
+use rustc_hir::{Block, BlockCheckMode, Expr, ExprKind, Node};
 use rustc_lint::{LateContext, LateLintPass, impl_lint_pass};
 
 declare_clippy_lint! {
@@ -63,12 +63,12 @@ impl<'tcx> LateLintPass<'tcx> for StrlenOnCStrings {
             && typeck
                 .expr_ty_adjusted(self_arg)
                 .peel_refs()
-                .is_lang_item(cx, LangItem::CStr)
+                .is_lang_item(cx.tcx, LangItem::CStr)
         {
             let ty = typeck.expr_ty(self_arg).peel_refs();
             let ty_kind = if ty.is_diag_item(cx, sym::cstring_type) {
                 "`CString` value"
-            } else if ty.is_lang_item(cx, LangItem::CStr) {
+            } else if ty.is_lang_item(cx.tcx, LangItem::CStr) {
                 "`CStr` value"
             } else {
                 "type that dereferences to `CStr`"
@@ -78,7 +78,7 @@ impl<'tcx> LateLintPass<'tcx> for StrlenOnCStrings {
             let span = match cx.tcx.parent_hir_node(expr.hir_id) {
                 Node::Block(
                     block @ &Block {
-                        rules: BlockCheckMode::UnsafeBlock(UnsafeSource::UserProvided),
+                        rules: BlockCheckMode::UnsafeUserProvided,
                         span,
                         ..
                     },

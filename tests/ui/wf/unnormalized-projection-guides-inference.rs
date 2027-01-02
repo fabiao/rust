@@ -1,5 +1,10 @@
 // The WF requirements of the *unnormalized* form of type annotations
 // can guide inference.
+
+//@ revisions: old next
+//@[old] compile-flags: -Znext-solver=coherence
+//@[next] compile-flags: -Znext-solver
+//@ ignore-compare-mode-next-solver (explicit revisions)
 //@ check-pass
 
 pub trait EqualTo {

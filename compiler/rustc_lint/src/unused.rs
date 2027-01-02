@@ -1,5 +1,6 @@
-use rustc_ast::util::{classify, parser};
-use rustc_ast::{self as ast, ExprKind, FnRetTy, ForLoop, HasAttrs as _, StmtKind};
+use rustc_ast::{
+    self as ast, ExprKind, FnRetTy, ForLoop, HasAttrs as _, StmtKind, classify, parser,
+};
 use rustc_data_structures::fx::FxHashMap;
 use rustc_errors::MultiSpan;
 use rustc_hir as hir;
@@ -34,7 +35,7 @@ declare_lint! {
     /// It is usually a mistake to have a statement that has no effect.
     pub PATH_STATEMENTS,
     Warn,
-    "path statements with no effect"
+    "path statements with no effect",
 }
 
 declare_lint_pass!(PathStatements => [PATH_STATEMENTS]);
@@ -154,6 +155,7 @@ trait UnusedDelimLint {
             | Try(expr)
             | Move(expr, _)
             | AddrOf(_, _, expr)
+            | RawHandle(expr)
             | UnsafeBinderCast(_, expr, _) => Self::expr_allows_remove_arg_block(expr),
             Array(exprs) | Tup(exprs) => {
                 exprs.iter().all(|expr| Self::expr_allows_remove_arg_block(expr))
@@ -198,10 +200,15 @@ trait UnusedDelimLint {
             | Paren(_)
             | Become(_) => true,
             Call(..) | MethodCall(_) | Let(..) | Field(..) | MacCall(_) | FormatArgs(_) => false,
+            // FIXME(temporary_rescoping): we can be more precise
+            Rescope(..) => false,
             // `gca!()` is invalid in function/method argument position.
-            GcaMacro(_) => false,
+            Gca(_) => false,
             // don't lint for placeholder/error-recovery
             Underscore | Err(_) | Dummy => false,
+
+            // FIXME(scrabsha):
+            ExprKind::ViewProjection(..) => unimplemented!(),
         }
     }
 
@@ -391,6 +398,9 @@ trait UnusedDelimLint {
         keep_space: (bool, bool),
         is_kw: bool,
     ) {
+        if cx.in_external_macro_item {
+            return;
+        }
         let sm = cx.sess().source_map();
         // The warning points at the delimiter alone. The help only does so if there is a comment
         // between the delimiter and the inner value, so the comment is kept.
@@ -662,7 +672,7 @@ declare_lint! {
     /// preferred style for writing these expressions.
     pub(super) UNUSED_PARENS,
     Warn,
-    "`if`, `match`, `while` and `return` do not need parentheses"
+    "`if`, `match`, `while` and `return` do not need parentheses",
 }
 
 #[derive(Default)]
@@ -722,6 +732,9 @@ impl UnusedDelimLint for UnusedParens {
         match value.kind {
             ast::ExprKind::Paren(ref inner) => {
                 if !Self::is_expr_delims_necessary(inner, ctx, followed_by_block)
+                    // `$e:expr_2021` can't start with `const { .. }` so these parentheses may be
+                    // required by a macro call that is no longer visible after expansion.
+                    && !matches!(classify::leading_expr(inner).kind, ast::ExprKind::ConstBlock(_))
                     && value.attrs.is_empty()
                     && !value.span.from_expansion()
                     && (ctx != UnusedDelimsCtx::LetScrutineeExpr
@@ -1161,7 +1174,7 @@ declare_lint! {
     /// preferred style for writing these expressions.
     pub(super) UNUSED_BRACES,
     Warn,
-    "unnecessary braces around an expression"
+    "unnecessary braces around an expression",
 }
 
 declare_lint_pass!(UnusedBraces => [UNUSED_BRACES]);
@@ -1349,7 +1362,7 @@ declare_lint! {
     /// stylistic choice.
     UNUSED_IMPORT_BRACES,
     Allow,
-    "unnecessary braces around an imported item"
+    "unnecessary braces around an imported item",
 }
 
 declare_lint_pass!(UnusedImportBraces => [UNUSED_IMPORT_BRACES]);
@@ -1416,7 +1429,7 @@ declare_lint! {
     /// should be used instead to avoid the allocation.
     pub(super) UNUSED_ALLOCATION,
     Warn,
-    "detects unnecessary allocations that can be eliminated"
+    "detects unnecessary allocations that can be eliminated",
 }
 
 declare_lint_pass!(UnusedAllocation => [UNUSED_ALLOCATION]);

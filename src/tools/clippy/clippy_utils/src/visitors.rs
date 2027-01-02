@@ -9,7 +9,7 @@ use rustc_hir::def::{CtorKind, DefKind, Res};
 use rustc_hir::intravisit::{self, Visitor, walk_block, walk_expr, walk_qpath};
 use rustc_hir::{
     self as hir, AmbigArg, AnonConst, Arm, Block, BlockCheckMode, Body, BodyId, CRATE_HIR_ID, ConstBlock, Expr,
-    ExprKind, HirId, ItemId, ItemKind, LetExpr, Pat, QPath, Stmt, StructTailExpr, UnOp, UnsafeSource,
+    ExprKind, HirId, ItemId, ItemKind, LetExpr, Pat, QPath, Stmt, StructTailExpr, UnOp,
 };
 use rustc_lint::LateContext;
 use rustc_middle::hir::nested_filter;
@@ -510,7 +510,7 @@ pub fn is_expr_unsafe<'tcx>(cx: &LateContext<'tcx>, e: &'tcx Expr<'_>) -> bool {
                 {
                     ControlFlow::Break(())
                 },
-                ExprKind::Call(func, _) => match *self.cx.typeck_results().expr_ty(func).peel_refs().kind() {
+                ExprKind::Call(func, _) => match self.cx.typeck_results().expr_ty(func).peel_refs().kind() {
                     ty::FnDef(id, _) if self.cx.tcx.fn_sig(id).skip_binder().safety().is_unsafe() => {
                         ControlFlow::Break(())
                     },
@@ -530,7 +530,7 @@ pub fn is_expr_unsafe<'tcx>(cx: &LateContext<'tcx>, e: &'tcx Expr<'_>) -> bool {
             }
         }
         fn visit_block(&mut self, b: &'tcx Block<'_>) -> Self::Result {
-            if matches!(b.rules, BlockCheckMode::UnsafeBlock(_)) {
+            if b.is_unsafe() {
                 ControlFlow::Continue(())
             } else {
                 walk_block(self, b)
@@ -564,7 +564,7 @@ pub fn contains_unsafe_block<'tcx>(cx: &LateContext<'tcx>, e: &'tcx Expr<'tcx>) 
         }
 
         fn visit_block(&mut self, b: &'tcx Block<'_>) -> Self::Result {
-            if b.rules == BlockCheckMode::UnsafeBlock(UnsafeSource::UserProvided) {
+            if b.rules == BlockCheckMode::UnsafeUserProvided {
                 ControlFlow::Break(())
             } else {
                 walk_block(self, b)
@@ -778,7 +778,11 @@ pub fn for_each_unconsumed_temporary<'tcx, B>(
             | ExprKind::Continue(_)
             | ExprKind::InlineAsm(_)
             | ExprKind::OffsetOf(..)
+            | ExprKind::RawHandle(..)
             | ExprKind::Err(_) => (),
+
+            // FIXME(scrabsha):
+            ExprKind::ViewProjection { .. } => unimplemented!(),
         }
         ControlFlow::Continue(())
     }

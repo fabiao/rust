@@ -5,7 +5,7 @@ use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_macros::{Lift, StableHash, TyDecodable, TyEncodable, TypeFoldable, TypeVisitable};
 use rustc_span::{DUMMY_SP, RemapPathScopeComponents, Span, Symbol, bug};
-use rustc_type_ir::TypeVisitableExt;
+use rustc_type_ir::{IsRigid, TypeVisitableExt};
 
 use super::interpret::ReportedErrorInfo;
 use crate::mir::interpret::{AllocId, AllocRange, ErrorHandled, GlobalAlloc, Scalar, alloc_range};
@@ -333,6 +333,16 @@ impl<'tcx> Const<'tcx> {
                     ConstKind::Expr(_) => {
                         bug!("Normalization of `ty::ConstKind::Expr` is unimplemented")
                     }
+
+                    // We return TooGeneric to match the non-gca path where
+                    // Instance::try_resolve returns Ok(None) mapped to TooGeneric and the
+                    // collector quietly skips the const.
+                    //
+                    // FIXME: Handle consts with trivially false bounds properly (report a real error or something),
+                    // then turn this arm back into a delayed_bug like the fallback below.
+                    ConstKind::Alias(IsRigid::Yes, _) => {
+                        return Err(ErrorHandled::TooGeneric(span));
+                    }
                     _ => Err(ReportedErrorInfo::non_const_eval_error(
                         tcx.dcx().delayed_bug("Unevaluated `ty::Const` in MIR body"),
                     )
@@ -449,7 +459,7 @@ impl<'tcx> Const<'tcx> {
 
     pub fn from_usize(tcx: TyCtxt<'tcx>, n: u64) -> Self {
         let ty = tcx.types.usize;
-        let typing_env = ty::TypingEnv::fully_monomorphized();
+        let typing_env = ty::TypingEnv::fully_monomorphized_no_rigid_aliases();
         Self::from_bits(tcx, n as u128, typing_env, ty)
     }
 

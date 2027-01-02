@@ -11,13 +11,22 @@ Target tuples available so far:
 
 **Tier: 2 (without host tools)**
 
-Target tuples available so far:
+Target tuple available so far:
 - `i686-pc-windows-gnullvm`
+
+**Tier: 3**
+
+Target tuple available so far:
+- `arm64ec-pc-windows-gnullvm`
 
 ## Target maintainers
 
+`aarch64-pc-windows-gnullvm`, `x86_64-pc-windows-gnullvm` and `i686-pc-windows-gnullvm`:
 [@mati865](https://github.com/mati865)
 [@thomcc](https://github.com/thomcc)
+
+`arm64ec-pc-windows-gnullvm`:
+[@Master-Hash](https://github.com/Master-Hash)
 
 ## Requirements
 

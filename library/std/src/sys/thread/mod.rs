@@ -154,7 +154,6 @@ cfg_select! {
     target_os = "vxworks",
     target_os = "wasi",
     target_vendor = "apple",
-    target_os = "motor",
     target_os = "vexos",
     target_os = "fuchsia",
 )))]

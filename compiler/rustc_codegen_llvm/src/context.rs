@@ -38,7 +38,7 @@ use crate::back::write::to_llvm_code_model;
 use crate::builder::gpu_offload::{OffloadGlobals, OffloadKernelGlobals};
 use crate::callee::get_fn;
 use crate::debuginfo::metadata::apply_vcall_visibility_metadata;
-use crate::llvm::{self, Metadata, MetadataKindId, Module, Type, Value};
+use crate::llvm::{self, FunctionSignature, Metadata, MetadataKindId, Module, Type, Value};
 use crate::{attributes, common, coverageinfo, debuginfo, llvm_util};
 
 /// `TyCtxt` (and related cache datastructures) can't be move between threads.
@@ -141,10 +141,14 @@ pub(crate) struct FullCx<'ll, 'tcx> {
     pub sanitizer_ignorelist: Option<SanitizerIgnoreList>,
 
     eh_personality: Cell<Option<Value<'ll>>>,
-    pub rust_try_fn: Cell<Option<(Type<'ll>, Value<'ll>)>>,
+    pub rust_try_fn: Cell<Option<(FunctionSignature<'ll>, Value<'ll>)>>,
 
-    intrinsics:
-        RefCell<FxHashMap<(Cow<'static, str>, SmallVec<[Type<'ll>; 2]>), (Type<'ll>, Value<'ll>)>>,
+    intrinsics: RefCell<
+        FxHashMap<
+            (Cow<'static, str>, SmallVec<[Type<'ll>; 2]>),
+            (FunctionSignature<'ll>, Value<'ll>),
+        >,
+    >,
 
     /// A counter that is used for generating local symbol names
     local_gen_sym_counter: Cell<usize>,
@@ -214,9 +218,13 @@ fn init_module<'ll, 'tcx>(tcx: TyCtxt<'tcx>, llcx: llvm::Context<'ll>, llmod: ll
             target_data_layout = target_data_layout
                 .replace("-p10:32:32-p11:32:32-p12:32:32-p13:32:32-p14:32:32-p15:32:32", "");
         }
-        if sess.target.arch == Arch::PowerPC64 && sess.target.os == Os::FreeBsd {
-            // LLVM 24 updated the powerpc64 FreeBSD layout to use 16-byte stack and vector
-            // alignment: https://github.com/llvm/llvm-project/pull/232336
+        if sess.target.arch == Arch::PowerPC64
+            && matches!(sess.target.os, Os::FreeBsd | Os::OpenBsd)
+        {
+            // LLVM 24 updated the powerpc64 FreeBSD and OpenBSD layouts to use 16-byte stack and
+            // vector alignment:
+            // - https://github.com/llvm/llvm-project/pull/232336 (FreeBSD)
+            // - https://github.com/llvm/llvm-project/pull/245115 (OpenBSD)
             target_data_layout = target_data_layout.replace("-S128-v256:256:256-v512:512:512", "");
         }
     }
@@ -575,7 +583,7 @@ fn init_module<'ll, 'tcx>(tcx: TyCtxt<'tcx>, llcx: llvm::Context<'ll>, llmod: ll
     }
 
     if llvm_version >= (24, 0, 0) {
-        if sess.target.singlethread(&sess.internal_target_features) {
+        if sess.target.singlethread(&sess.rust_target_features) {
             llvm::add_module_flag_str(
                 llmod,
                 llvm::ModuleFlagMergeBehavior::Error,
@@ -886,6 +894,9 @@ impl<'ll> SimpleCx<'ll> {
     pub(crate) fn get_type_of_global(&self, val: Value<'ll>) -> Type<'ll> {
         unsafe { llvm::LLVMGlobalGetValueType(val) }
     }
+    pub(crate) fn get_type_of_function_global(&self, val: Value<'ll>) -> FunctionSignature<'ll> {
+        FunctionSignature::from_type(self.get_type_of_global(val)).unwrap()
+    }
     pub(crate) fn val_ty(&self, v: Value<'ll>) -> Type<'ll> {
         common::val_ty(v)
     }
@@ -902,7 +913,7 @@ impl<'ll> SimpleCx<'ll> {
 }
 
 impl<'ll, CX: Borrow<SCx<'ll>>> GenericCx<'ll, CX> {
-    pub(crate) fn get_metadata_value(&self, metadata: &'ll Metadata) -> Value<'ll> {
+    pub(crate) fn get_metadata_value(&self, metadata: Metadata<'ll>) -> Value<'ll> {
         llvm::LLVMMetadataAsValue(self.llcx(), metadata)
     }
 
@@ -930,7 +941,7 @@ impl<'ll, CX: Borrow<SCx<'ll>>> GenericCx<'ll, CX> {
         unsafe { llvm::LLVMGetMDKindIDInContext(self.llcx(), name.as_ptr(), name.len() as c_uint) }
     }
 
-    pub(crate) fn create_metadata(&self, name: &[u8]) -> &'ll Metadata {
+    pub(crate) fn create_metadata(&self, name: &[u8]) -> Metadata<'ll> {
         unsafe { llvm::LLVMMDStringInContext2(self.llcx(), name.as_ptr(), name.len()) }
     }
 
@@ -1083,7 +1094,7 @@ impl<'ll, 'tcx> MiscCodegenMethods<'tcx> for CodegenCx<'ll, 'tcx> {
         attributes::apply_to_llfn(llfn, llvm::AttributePlace::Function, &attrs);
     }
 
-    fn declare_c_main(&self, fn_type: Self::Type) -> Option<Self::Function> {
+    fn declare_c_main(&self, fn_type: Self::FunctionSignature) -> Option<Self::Function> {
         let entry_name = self.sess().target.entry_name.as_ref();
         if self.get_declared_value(entry_name).is_none() {
             let llfn = self.declare_entry_fn(
@@ -1115,7 +1126,7 @@ impl<'ll> CodegenCx<'ll, '_> {
         &self,
         base_name: Cow<'static, str>,
         type_params: &[Type<'ll>],
-    ) -> (Type<'ll>, Value<'ll>) {
+    ) -> (FunctionSignature<'ll>, Value<'ll>) {
         *self
             .intrinsics
             .borrow_mut()
@@ -1129,7 +1140,7 @@ impl<'ll> CodegenCx<'ll, '_> {
         &self,
         base_name: &str,
         type_params: &[Type<'ll>],
-    ) -> (Type<'ll>, Value<'ll>) {
+    ) -> (FunctionSignature<'ll>, Value<'ll>) {
         match base_name {
             // This isn't an "LLVM intrinsic", but LLVM's optimization passes
             // recognize it like one (including turning it into `bcmp` sometimes)
@@ -1168,7 +1179,7 @@ impl<'ll> CodegenCx<'ll, '_> {
                 let intrinsic = llvm::Intrinsic::lookup(base_name.as_bytes())
                     .unwrap_or_else(|| bug!("Unknown intrinsic: `{base_name}`"));
                 let f = intrinsic.get_declaration(self.llmod, type_params);
-                (self.get_type_of_global(f), f)
+                (self.get_type_of_function_global(f), f)
             }
         }
     }
@@ -1206,12 +1217,12 @@ impl CodegenCx<'_, '_> {
 
 impl<'ll, CX: Borrow<SCx<'ll>>> GenericCx<'ll, CX> {
     /// Wrapper for `LLVMMDNodeInContext2`, i.e. `llvm::MDNode::get`.
-    pub(crate) fn md_node_in_context(&self, md_list: &[&'ll Metadata]) -> &'ll Metadata {
+    pub(crate) fn md_node_in_context(&self, md_list: &[Metadata<'ll>]) -> Metadata<'ll> {
         unsafe { llvm::LLVMMDNodeInContext2(self.llcx(), md_list.as_ptr(), md_list.len()) }
     }
 
     /// A wrapper for [`llvm::LLVMSetMetadata`], but it takes `Metadata` as a parameter instead of `Value`.
-    pub(crate) fn set_metadata(&self, val: Value<'ll>, kind_id: MetadataKindId, md: &'ll Metadata) {
+    pub(crate) fn set_metadata(&self, val: Value<'ll>, kind_id: MetadataKindId, md: Metadata<'ll>) {
         let node = self.get_metadata_value(md);
         llvm::LLVMSetMetadata(val, kind_id, node);
     }
@@ -1224,8 +1235,8 @@ impl<'ll, CX: Borrow<SCx<'ll>>> GenericCx<'ll, CX> {
         &self,
         instruction: Value<'ll>,
         kind_id: MetadataKindId,
-        md_list: &[&'ll Metadata],
-    ) -> &'ll Metadata {
+        md_list: &[Metadata<'ll>],
+    ) -> Metadata<'ll> {
         let md = self.md_node_in_context(md_list);
         self.set_metadata(instruction, kind_id, md);
         md
@@ -1239,7 +1250,7 @@ impl<'ll, CX: Borrow<SCx<'ll>>> GenericCx<'ll, CX> {
         &self,
         module: Module<'ll>,
         kind_name: &CStr,
-        md_list: &[&'ll Metadata],
+        md_list: &[Metadata<'ll>],
     ) {
         let md = self.md_node_in_context(md_list);
         let md_as_val = self.get_metadata_value(md);
@@ -1253,7 +1264,7 @@ impl<'ll, CX: Borrow<SCx<'ll>>> GenericCx<'ll, CX> {
         &self,
         global: Value<'ll>,
         kind_id: MetadataKindId,
-        md_list: &[&'ll Metadata],
+        md_list: &[Metadata<'ll>],
     ) {
         let md = self.md_node_in_context(md_list);
         unsafe { llvm::LLVMGlobalAddMetadata(global, kind_id, md) };
@@ -1266,7 +1277,7 @@ impl<'ll, CX: Borrow<SCx<'ll>>> GenericCx<'ll, CX> {
         &self,
         global: Value<'ll>,
         kind_id: MetadataKindId,
-        md_list: &[&'ll Metadata],
+        md_list: &[Metadata<'ll>],
     ) {
         let md = self.md_node_in_context(md_list);
         unsafe { llvm::LLVMGlobalSetMetadata(global, kind_id, md) };
@@ -1296,7 +1307,7 @@ impl<'tcx> ty::layout::HasTyCtxt<'tcx> for CodegenCx<'_, 'tcx> {
 
 impl<'tcx, 'll> HasTypingEnv<'tcx> for CodegenCx<'ll, 'tcx> {
     fn typing_env(&self) -> ty::TypingEnv<'tcx> {
-        ty::TypingEnv::fully_monomorphized()
+        ty::TypingEnv::fully_monomorphized_no_rigid_aliases()
     }
 }
 

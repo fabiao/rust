@@ -257,7 +257,7 @@ LL |     _ = &&0 == Foo;
              i64
            and 8 others
 
-error[E0369]: binary operation `==` cannot be applied to type `Foo`
+error[E0369]: cannot compare `Foo` to `&&{integer}`
   --> $DIR/binary-op-suggest-deref.rs:60:13
    |
 LL |     _ = Foo == &&0;
@@ -266,10 +266,10 @@ LL |     _ = Foo == &&0;
    |         Foo
    |
 note: an implementation of `PartialEq<&&{integer}>` might be missing for `Foo`
-  --> $DIR/binary-op-suggest-deref.rs:57:5
+  --> $DIR/binary-op-suggest-deref.rs:57:12
    |
 LL |     struct Foo;
-   |     ^^^^^^^^^^ must implement `PartialEq<&&{integer}>`
+   |            ^^^ must implement `PartialEq<&&{integer}>`
 
 error[E0277]: can't compare `&String` with `str`
   --> $DIR/binary-op-suggest-deref.rs:69:20

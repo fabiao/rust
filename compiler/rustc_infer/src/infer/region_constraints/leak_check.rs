@@ -4,6 +4,7 @@ use rustc_data_structures::graph::vec_graph::VecGraph;
 use rustc_index::Idx;
 use rustc_middle::ty::error::TypeError;
 use rustc_span::span_bug;
+use rustc_type_ir::region_constraint::LeafRegionConstraint;
 use tracing::{debug, instrument};
 
 use super::*;
@@ -366,22 +367,31 @@ impl<'tcx> MiniGraph<'tcx> {
         let mut edges = Vec::new();
 
         // Note that if `R2: R1`, we get a callback `r1, r2`, so `target` is first parameter.
-        Self::iterate_region_constraints(
-            region_constraints,
-            only_consider_snapshot,
-            |target, source| {
-                let source_node = Self::add_node(&mut nodes, source);
-                let target_node = Self::add_node(&mut nodes, target);
-                edges.push((source_node, target_node));
-            },
-        );
+        let each_edge = |target, source| {
+            let source_node = Self::add_node(&mut nodes, source);
+            let target_node = Self::add_node(&mut nodes, target);
+            edges.push((source_node, target_node));
+        };
+
+        match region_constraints.storage.data {
+            RegionConstraintData::Solver(_) => Self::iterate_region_constraints_solver(
+                region_constraints,
+                only_consider_snapshot,
+                each_edge,
+            ),
+            RegionConstraintData::Legacy(_) => Self::iterate_region_constraints_legacy(
+                region_constraints,
+                only_consider_snapshot,
+                each_edge,
+            ),
+        }
         let graph = VecGraph::<_, false>::new(nodes.len(), edges);
         let sccs = Sccs::new(&graph);
         Self { nodes, sccs }
     }
 
     /// Invokes `each_edge(R1, R2)` for each edge where `R2: R1`
-    fn iterate_region_constraints(
+    fn iterate_region_constraints_legacy(
         region_constraints: &RegionConstraintCollector<'_, 'tcx>,
         only_consider_snapshot: Option<&CombinedSnapshot<'tcx>>,
         mut each_edge: impl FnMut(ty::Region<'tcx>, ty::Region<'tcx>),
@@ -392,7 +402,6 @@ impl<'tcx> MiniGraph<'tcx> {
             {
                 match undo_entry {
                     &AddConstraint(i) => {
-                        // FIXME(-Zassumptions-on-binders): Handle solver_data here and elsewhere in this fn
                         region_constraints.legacy_data().constraints[i].0.iter_outlives().for_each(
                             |Constraint { kind: _, sub, sup, visible_for_leak_check }| {
                                 match visible_for_leak_check {
@@ -408,8 +417,9 @@ impl<'tcx> MiniGraph<'tcx> {
                         "we never add verifications while doing higher-ranked things",
                     ),
                     &AddCombination(..) | &AddVar(..) => {}
-                    // FIXME(-Zassumptions-on-binders): we probably need to handle this in some manner
-                    &OverwriteSolverRegionConstraint { .. } => {}
+                    &OverwriteSolverRegionConstraint { .. } | &AddSolverRegionConstraint(..) => {
+                        unreachable!()
+                    }
                 }
             }
         } else {
@@ -425,6 +435,47 @@ impl<'tcx> MiniGraph<'tcx> {
                         ty::VisibleForLeakCheck::Unreachable => unreachable!(),
                     }
                 })
+        }
+    }
+
+    /// Invokes `each_edge(R1, R2)` for each edge where `R2: R1`
+    fn iterate_region_constraints_solver(
+        region_constraints: &RegionConstraintCollector<'_, 'tcx>,
+        only_consider_snapshot: Option<&CombinedSnapshot<'tcx>>,
+        mut each_edge: impl FnMut(ty::Region<'tcx>, ty::Region<'tcx>),
+    ) {
+        let mut handle_entry =
+            |(constraint, vis): (&SolverRegionConstraint<'tcx>, ty::VisibleForLeakCheck)| {
+                for (leaf, _span) in &constraint.and_constraint {
+                    if let LeafRegionConstraint::RegionOutlives(sup, sub) = leaf {
+                        match vis {
+                            ty::VisibleForLeakCheck::Yes => each_edge(*sub, *sup),
+                            ty::VisibleForLeakCheck::No => {}
+                            ty::VisibleForLeakCheck::Unreachable => unreachable!(),
+                        }
+                    }
+                }
+            };
+        if let Some(snapshot) = only_consider_snapshot {
+            for undo_entry in
+                region_constraints.undo_log.region_constraints_in_snapshot(&snapshot.undo_snapshot)
+            {
+                match undo_entry {
+                    &AddConstraint(_) | &AddVerify(_) => {
+                        bug!("We use the old region constraint when assumptions_on_binders is on")
+                    }
+
+                    &AddCombination(..) | &AddVar(..) => {}
+                    &OverwriteSolverRegionConstraint { .. } => {}
+                    &AddSolverRegionConstraint(index) => {
+                        handle_entry(region_constraints.solver_data().get(index).unwrap());
+                    }
+                }
+            }
+        } else {
+            for leaf in region_constraints.solver_data().iter() {
+                handle_entry(leaf);
+            }
         }
     }
 

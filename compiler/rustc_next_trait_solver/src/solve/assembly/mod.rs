@@ -6,8 +6,10 @@ use std::cell::Cell;
 use std::ops::ControlFlow;
 
 use derive_where::derive_where;
+use rustc_type_ir::fast_reject::DeepRejectCtxt;
 use rustc_type_ir::inherent::*;
 use rustc_type_ir::lang_items::SolverTraitLangItem;
+use rustc_type_ir::predicates::{Clause, Predicate};
 use rustc_type_ir::search_graph::CandidateHeadUsages;
 use rustc_type_ir::solve::{
     AliasBoundKind, MaybeInfo, NoSolutionOrRerunNonErased, QueryResultOrRerunNonErased,
@@ -64,8 +66,8 @@ where
         ecx: &mut EvalCtxt<'_, D>,
         parent_source: CandidateSource<I>,
         goal: Goal<I, Self>,
-        assumption: I::Clause,
-        requirements: impl IntoIterator<Item = (GoalSource, Goal<I, I::Predicate>)>,
+        assumption: Clause<I>,
+        requirements: impl IntoIterator<Item = (GoalSource, Goal<I, Predicate<I>>)>,
     ) -> Result<Candidate<I>, NoSolutionOrRerunNonErased> {
         Self::probe_and_match_goal_against_assumption(ecx, parent_source, goal, assumption, |ecx| {
             for (nested_source, goal) in requirements {
@@ -78,13 +80,13 @@ where
     /// Consider a clause specifically for a `dyn Trait` self type. This requires
     /// additionally checking all of the supertraits and object bounds to hold,
     /// since they're not implied by the well-formedness of the object type.
-    /// `NormalizesTo` overrides this to not check the supertraits for backwards
+    /// `SelectAssocCandidate` overrides this to not check the supertraits for backwards
     /// compatibility with the old solver. cc trait-system-refactor-initiative#245.
     fn probe_and_consider_object_bound_candidate(
         ecx: &mut EvalCtxt<'_, D>,
         source: CandidateSource<I>,
         goal: Goal<I, Self>,
-        assumption: I::Clause,
+        assumption: Clause<I>,
     ) -> Result<Candidate<I>, NoSolutionOrRerunNonErased> {
         // We inline much of `probe_and_match_goal_against_assumption` and
         // `TraitPredicate::match_assumption` here, as we never encounter
@@ -223,7 +225,7 @@ where
         ecx: &mut EvalCtxt<'_, D>,
         source: CandidateSource<I>,
         goal: Goal<I, Self>,
-        assumption: I::Clause,
+        assumption: Clause<I>,
         then: impl FnOnce(&mut EvalCtxt<'_, D>) -> QueryResultOrRerunNonErased<I>,
     ) -> Result<Candidate<I>, NoSolutionOrRerunNonErased> {
         Self::fast_reject_assumption(ecx, goal, assumption)?;
@@ -237,7 +239,7 @@ where
     fn fast_reject_assumption(
         ecx: &mut EvalCtxt<'_, D>,
         goal: Goal<I, Self>,
-        assumption: I::Clause,
+        assumption: Clause<I>,
     ) -> Result<(), NoSolution>;
 
     fn non_fast_rejected_caller_bounds(
@@ -317,7 +319,13 @@ where
         goal: Goal<I, Self>,
     ) -> Result<Candidate<I>, NoSolutionOrRerunNonErased>;
 
-    /// A type is a `FnStatic` if it is of `FnDef` type.
+    /// A type is a `FnAddr` if it is of `FnDef` or `FnPtr` type.
+    fn consider_builtin_fn_addr_trait_candidate(
+        ecx: &mut EvalCtxt<'_, D>,
+        goal: Goal<I, Self>,
+    ) -> Result<Candidate<I>, NoSolutionOrRerunNonErased>;
+
+    /// A type is a `FnStatic` if it is of `FnDef` or non-capturing closure type.
     fn consider_builtin_fn_static_trait_candidate(
         ecx: &mut EvalCtxt<'_, D>,
         goal: Goal<I, Self>,
@@ -600,18 +608,35 @@ where
     ) -> Result<(), RerunNonErased> {
         let cx = self.cx();
         let goal_trait_ref = goal.predicate.trait_ref(cx);
-        cx.for_each_relevant_impl(goal_trait_ref, |impl_def_id| -> Result<_, _> {
-            match G::consider_impl_candidate(self, goal, goal_trait_ref, impl_def_id, |ecx| {
-                ecx.evaluate_added_goals_and_make_canonical_response(Certainty::Yes)
-            })
-            .map_err_to_rerun()?
-            {
-                Ok(candidate) => candidates.push(candidate),
-                Err(NoSolution) => {}
-            }
+        cx.for_each_impl_reject_via_simplified_and_ground_self_ty(
+            goal_trait_ref,
+            |impl_def_id| -> Result<_, _> {
+                let impl_trait_ref = cx.impl_trait_ref(impl_def_id);
+                if !DeepRejectCtxt::relate_rigid_infer(cx)
+                    .args_may_unify(goal_trait_ref.args, impl_trait_ref.skip_binder().args)
+                {
+                    return Ok(());
+                }
 
-            Ok(())
-        })
+                // For every `default impl`, there's always a non-default `impl` that will *also*
+                // apply. There's no reason to register a candidate for this impl, since it is
+                // *not* proof that the trait goal holds.
+                if cx.impl_is_default(impl_def_id) {
+                    return Ok(());
+                }
+
+                match G::consider_impl_candidate(self, goal, goal_trait_ref, impl_def_id, |ecx| {
+                    ecx.evaluate_added_goals_and_make_canonical_response(Certainty::Yes)
+                })
+                .map_err_to_rerun()?
+                {
+                    Ok(candidate) => candidates.push(candidate),
+                    Err(NoSolution) => {}
+                }
+
+                Ok(())
+            },
+        )
     }
 
     #[instrument(level = "trace", skip_all)]
@@ -690,11 +715,10 @@ where
                     G::consider_builtin_fn_ptr_trait_candidate(self, goal)
                 }
                 Some(SolverTraitLangItem::FnAddrTrait) => {
-                    if matches!(goal.predicate.self_ty().kind(), ty::FnDef(..)) {
-                        G::consider_builtin_fn_static_trait_candidate(self, goal)
-                    } else {
-                        G::consider_builtin_fn_ptr_trait_candidate(self, goal)
-                    }
+                    G::consider_builtin_fn_addr_trait_candidate(self, goal)
+                }
+                Some(SolverTraitLangItem::FnStaticTrait) => {
+                    G::consider_builtin_fn_static_trait_candidate(self, goal)
                 }
                 Some(SolverTraitLangItem::AsyncFnKindHelper) => {
                     G::consider_builtin_async_fn_kind_helper_candidate(self, goal)
@@ -834,6 +858,7 @@ where
             | ty::CoroutineWitness(..)
             | ty::Never
             | ty::Tuple(_)
+            | ty::View(..)
             | ty::Param(_)
             | ty::Placeholder(..)
             | ty::Infer(ty::IntVar(_) | ty::FloatVar(_))
@@ -876,9 +901,6 @@ where
                 self.cx().delay_bug(format!("could not normalize {self_ty:?}, it is not WF"));
                 return Ok(());
             }
-
-            // FIXME(scrabsha)
-            ty::View(..) => unimplemented!(),
         };
 
         match consider_self_bounds {
@@ -981,6 +1003,7 @@ where
             | ty::CoroutineWitness(..)
             | ty::Never
             | ty::Tuple(_)
+            | ty::View(..)
             | ty::Param(_)
             | ty::Placeholder(..)
             | ty::Infer(ty::IntVar(_) | ty::FloatVar(_))
@@ -988,9 +1011,6 @@ where
             ty::Infer(ty::TyVar(_) | ty::FreshTy(_) | ty::FreshIntTy(_) | ty::FreshFloatTy(_))
             | ty::Bound(..) => panic!("unexpected self type for `{goal:?}`"),
             ty::Dynamic(bounds, ..) => bounds,
-
-            // FIXME(scrabsha)
-            ty::View(..) => unimplemented!(),
         };
 
         // Do not consider built-in object impls for dyn-incompatible types.
@@ -1028,7 +1048,7 @@ where
                     self,
                     CandidateSource::BuiltinImpl(BuiltinImplSource::Object(idx)),
                     goal,
-                    assumption.upcast(cx),
+                    assumption.skip_norm_wip().upcast(cx),
                 ));
             }
         }
@@ -1056,7 +1076,7 @@ where
                 // prove the super trait bounds of the current goal.
                 //
                 // We skip the goal itself as that one would cycle.
-                let predicate: I::Predicate = trait_ref.upcast(cx);
+                let predicate: Predicate<I> = trait_ref.upcast(cx);
                 ecx.add_goals(
                     GoalSource::Misc,
                     elaborate::elaborate(cx, [predicate])
@@ -1234,16 +1254,36 @@ where
             let goal_trait_ref = goal.predicate.trait_ref(cx);
 
             cx.for_each_blanket_impl(goal.predicate.trait_def_id(cx), |impl_def_id| {
+                let impl_trait_ref = cx.impl_trait_ref(impl_def_id);
+                if !DeepRejectCtxt::relate_rigid_infer(cx)
+                    .args_may_unify(goal_trait_ref.args, impl_trait_ref.skip_binder().args)
+                {
+                    return Ok(());
+                }
+
+                // For every `default impl`, there's always a non-default `impl` that will *also*
+                // apply. There's no reason to register a candidate for this impl, since it is
+                // *not* proof that the trait goal holds.
+                if cx.impl_is_default(impl_def_id) {
+                    return Ok(());
+                }
+
                 match G::consider_impl_candidate(self, goal, goal_trait_ref, impl_def_id, |ecx| {
-                    if ecx.shallow_resolve(self_ty).is_ty_var() {
-                        // We force the certainty of impl candidates to be `Maybe`.
+                    if goal_trait_ref
+                        .args
+                        .iter()
+                        .all(|arg| ecx.deeply_resolve_ignoring_regions(arg) == arg)
+                    {
+                        // Blanket impls may guide inference for not-yet-defined opaques,
+                        // but matching the impl must not constrain the trait arguments.
+                        //
+                        // FIXME(trait-system-refactor-initiative#229): This is brittle:
+                        // added goals, including those for normalizing the impl header,
+                        // are evaluated only after this check and may constrain the args.
                         ecx.evaluate_added_goals_and_make_canonical_response(Certainty::AMBIGUOUS)
                     } else {
-                        // We don't want to use impls if they constrain the opaque.
-                        //
-                        // FIXME(trait-system-refactor-initiative#229): This isn't
-                        // perfect yet as it still allows us to incorrectly constrain
-                        // other inference variables.
+                        // We don't want to use impls if they constrain the opaque or
+                        // another input of the trait goal.
                         Err(NoSolution.into())
                     }
                 })
@@ -1274,7 +1314,7 @@ where
     }
 
     /// Assemble and merge candidates for goals which are related to an underlying trait
-    /// goal. Right now, this is normalizes-to and host effect goals.
+    /// goal. Right now, this is select-assoc-candidate and host effect goals.
     ///
     /// We sadly can't simply take all possible candidates for normalization goals
     /// and check whether they result in the same constraints. We want to make sure

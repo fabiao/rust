@@ -6,7 +6,7 @@
 
 use std::fmt::Debug;
 
-use rustc_data_structures::fx::{FxHashSet, FxIndexSet};
+use rustc_data_structures::fx::FxIndexSet;
 use rustc_errors::Diag;
 use rustc_hir::def_id::{CRATE_DEF_ID, DefId};
 use rustc_infer::infer::{DefineOpaqueTypes, InferCtxt, TyCtxtInferExt};
@@ -241,15 +241,8 @@ fn overlap<'tcx>(
     };
 
     debug!("overlap: intercrate_ambiguity_causes={:#?}", intercrate_ambiguity_causes);
-    let involves_placeholder = infcx
-        .inner
-        .borrow_mut()
-        .unwrap_region_constraints()
-        // FIXME(-Zassumptions-on-binders): Handle solver_data
-        .legacy_data()
-        .constraints
-        .iter()
-        .any(|c| c.0.involves_placeholders());
+    let involves_placeholder =
+        infcx.inner.borrow_mut().unwrap_region_constraints().data().involves_placeholder();
 
     let mut impl_header = infcx.deeply_resolve_ignoring_regions(impl1_header);
 
@@ -271,18 +264,23 @@ fn equate_impl_headers<'tcx>(
     impl1: &ImplHeader<'tcx>,
     impl2: &ImplHeader<'tcx>,
 ) -> Option<PredicateObligations<'tcx>> {
-    let result =
-        match (impl1.trait_ref, impl2.trait_ref) {
-            (Some(impl1_ref), Some(impl2_ref)) => infcx
-                .at(&ObligationCause::dummy(), param_env)
-                .eq(DefineOpaqueTypes::Yes, impl1_ref, impl2_ref),
-            (None, None) => infcx.at(&ObligationCause::dummy(), param_env).eq(
-                DefineOpaqueTypes::Yes,
-                impl1.self_ty,
-                impl2.self_ty,
-            ),
-            _ => bug!("equate_impl_headers given mismatched impl kinds"),
-        };
+    let result = match (impl1.trait_ref, impl2.trait_ref) {
+        (Some(impl1_ref), Some(impl2_ref)) => infcx.eq_raw(
+            &ObligationCause::dummy(),
+            param_env,
+            DefineOpaqueTypes::Yes,
+            impl1_ref,
+            impl2_ref,
+        ),
+        (None, None) => infcx.eq_raw(
+            &ObligationCause::dummy(),
+            param_env,
+            DefineOpaqueTypes::Yes,
+            impl1.self_ty,
+            impl2.self_ty,
+        ),
+        _ => bug!("equate_impl_headers given mismatched impl kinds"),
+    };
 
     result.map(|infer_ok| infer_ok.obligations).ok()
 }
@@ -418,7 +416,7 @@ fn impl_intersection_has_negative_obligation(
     // the impl headers. We should use these constraints as assumptions, not as
     // requirements, when proving the negated where clauses below.
     drop(equate_obligations);
-    drop(infcx.take_registered_region_obligations());
+    drop(infcx.take_registered_type_outlives_constraints());
     drop(infcx.take_registered_region_assumptions());
     drop(infcx.take_and_reset_region_constraints());
 
@@ -473,20 +471,20 @@ fn plug_infer_with_placeholders<'tcx>(
         fn visit_ty(&mut self, ty: Ty<'tcx>) {
             let ty = self.infcx.shallow_resolve(ty);
             if ty.is_ty_var() {
-                let Ok(InferOk { value: (), obligations }) =
-                    self.infcx.at(&ObligationCause::dummy(), ty::ParamEnv::empty()).eq(
-                        // Comparing against a type variable never registers hidden types anyway
-                        DefineOpaqueTypes::Yes,
-                        ty,
-                        Ty::new_placeholder(
-                            self.infcx.tcx,
-                            ty::PlaceholderType::new(
-                                self.universe,
-                                ty::BoundTy { var: self.next_var(), kind: ty::BoundTyKind::Anon },
-                            ),
+                let Ok(InferOk { value: (), obligations }) = self.infcx.eq_raw(
+                    &ObligationCause::dummy(),
+                    ty::ParamEnv::empty(),
+                    // Comparing against a type variable never registers hidden types anyway
+                    DefineOpaqueTypes::Yes,
+                    ty,
+                    Ty::new_placeholder(
+                        self.infcx.tcx,
+                        ty::PlaceholderType::new(
+                            self.universe,
+                            ty::BoundTy { var: self.next_var(), kind: ty::BoundTyKind::Anon },
                         ),
-                    )
-                else {
+                    ),
+                ) else {
                     bug!("we always expect to be able to plug an infer var with placeholder")
                 };
                 assert_eq!(obligations.len(), 0);
@@ -498,21 +496,21 @@ fn plug_infer_with_placeholders<'tcx>(
         fn visit_const(&mut self, ct: ty::Const<'tcx>) {
             let ct = self.infcx.shallow_resolve_const(ct);
             if ct.is_ct_infer() {
-                let Ok(InferOk { value: (), obligations }) =
-                    self.infcx.at(&ObligationCause::dummy(), ty::ParamEnv::empty()).eq(
-                        // The types of the constants are the same, so there is no hidden type
-                        // registration happening anyway.
-                        DefineOpaqueTypes::Yes,
-                        ct,
-                        ty::Const::new_placeholder(
-                            self.infcx.tcx,
-                            ty::PlaceholderConst::new(
-                                self.universe,
-                                ty::BoundConst::new(self.next_var()),
-                            ),
+                let Ok(InferOk { value: (), obligations }) = self.infcx.eq_raw(
+                    &ObligationCause::dummy(),
+                    ty::ParamEnv::empty(),
+                    // The types of the constants are the same, so there is no hidden type
+                    // registration happening anyway.
+                    DefineOpaqueTypes::Yes,
+                    ct,
+                    ty::Const::new_placeholder(
+                        self.infcx.tcx,
+                        ty::PlaceholderConst::new(
+                            self.universe,
+                            ty::BoundConst::new(self.next_var()),
                         ),
-                    )
-                else {
+                    ),
+                ) else {
                     bug!("we always expect to be able to plug an infer var with placeholder")
                 };
                 assert_eq!(obligations.len(), 0);
@@ -530,23 +528,23 @@ fn plug_infer_with_placeholders<'tcx>(
                     .unwrap_region_constraints()
                     .shallow_resolve_region_var(self.infcx.tcx, vid);
                 if r.is_var() {
-                    let Ok(InferOk { value: (), obligations }) =
-                        self.infcx.at(&ObligationCause::dummy(), ty::ParamEnv::empty()).eq(
-                            // Lifetimes don't contain opaque types (or any types for that matter).
-                            DefineOpaqueTypes::Yes,
-                            r,
-                            ty::Region::new_placeholder(
-                                self.infcx.tcx,
-                                ty::PlaceholderRegion::new(
-                                    self.universe,
-                                    ty::BoundRegion {
-                                        var: self.next_var(),
-                                        kind: ty::BoundRegionKind::Anon,
-                                    },
-                                ),
+                    let Ok(InferOk { value: (), obligations }) = self.infcx.eq_raw(
+                        &ObligationCause::dummy(),
+                        ty::ParamEnv::empty(),
+                        // Lifetimes don't contain opaque types (or any types for that matter).
+                        DefineOpaqueTypes::Yes,
+                        r,
+                        ty::Region::new_placeholder(
+                            self.infcx.tcx,
+                            ty::PlaceholderRegion::new(
+                                self.universe,
+                                ty::BoundRegion {
+                                    var: self.next_var(),
+                                    kind: ty::BoundRegionKind::Anon,
+                                },
                             ),
-                        )
-                    else {
+                        ),
+                    ) else {
                         bug!("we always expect to be able to plug an infer var with placeholder")
                     };
                     assert_eq!(obligations.len(), 0);
@@ -612,7 +610,6 @@ fn compute_intercrate_ambiguity_causes<'tcx>(
 }
 
 struct AmbiguityCausesVisitor<'a, 'tcx> {
-    cache: FxHashSet<Goal<'tcx, ty::Predicate<'tcx>>>,
     causes: &'a mut FxIndexSet<IntercrateAmbiguityCause<'tcx>>,
 }
 
@@ -622,10 +619,6 @@ impl<'a, 'tcx> ProofTreeVisitor<'tcx> for AmbiguityCausesVisitor<'a, 'tcx> {
     }
 
     fn visit_goal(&mut self, goal: &InspectGoal<'_, 'tcx>) {
-        if !self.cache.insert(goal.goal()) {
-            return;
-        }
-
         let infcx = goal.infcx();
         for cand in goal.candidates() {
             cand.visit_nested_in_probe(self);
@@ -735,10 +728,5 @@ fn search_ambiguity_causes<'tcx>(
     goal: Goal<'tcx, ty::Predicate<'tcx>>,
     causes: &mut FxIndexSet<IntercrateAmbiguityCause<'tcx>>,
 ) {
-    infcx.probe(|_| {
-        infcx.visit_proof_tree(
-            goal,
-            &mut AmbiguityCausesVisitor { cache: Default::default(), causes },
-        )
-    });
+    infcx.probe(|_| infcx.visit_proof_tree(goal, &mut AmbiguityCausesVisitor { causes }));
 }

@@ -717,7 +717,8 @@ pub fn try_evaluate_const<'tcx, E: Debug>(
                             }
                             Err(_) | Ok(None) => {
                                 let args = GenericArgs::identity_for_item(tcx, def_id);
-                                let typing_env = ty::TypingEnv::post_analysis(tcx, def_id);
+                                let typing_env =
+                                    ty::TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id);
                                 (args, typing_env)
                             }
                         }
@@ -749,7 +750,7 @@ pub fn try_evaluate_const<'tcx, E: Debug>(
                     // To prevent this we discard all the generic arguments and evalaute with identity args
                     // and in its own environment instead of the current environment we are normalizing in.
                     let args = GenericArgs::identity_for_item(tcx, def_id);
-                    let typing_env = ty::TypingEnv::post_analysis(tcx, def_id);
+                    let typing_env = ty::TypingEnv::post_analysis_no_rigid_aliases(tcx, def_id);
 
                     (args, typing_env)
                 }
@@ -781,9 +782,13 @@ pub fn try_evaluate_const<'tcx, E: Debug>(
 
                     // Since there is no generic parameter, we can just drop the environment
                     // to prevent query cycle.
-                    let typing_env = ty::TypingEnv::fully_monomorphized();
+                    let ty::PseudoCanonicalInput { typing_env, value: args } =
+                        ty::TypingEnv::fully_monomorphized_invalidating_rigid_aliases(
+                            tcx,
+                            alias_const.args,
+                        );
 
-                    (alias_const.args, typing_env)
+                    (args.skip_norm_wip(), typing_env)
                 }
             };
 
@@ -871,15 +876,16 @@ fn replace_param_and_infer_args_with_placeholder<'tcx>(
 /// used during analysis.
 pub fn impossible_clauses<'tcx>(tcx: TyCtxt<'tcx>, clauses: Vec<ty::Clause<'tcx>>) -> bool {
     debug!("impossible_clauses(clauses={:?})", clauses);
+    let ty::PseudoCanonicalInput { typing_env, value: clauses } =
+        ty::TypingEnv::fully_monomorphized_invalidating_rigid_aliases(tcx, clauses);
     let (infcx, param_env) = tcx
         .infer_ctxt()
         .with_next_trait_solver(true)
         .enable_next_solver_overflow_fcw(false)
-        .build_with_typing_env(ty::TypingEnv::fully_monomorphized());
+        .build_with_typing_env(typing_env);
 
     let ocx = ObligationCtxt::new(&infcx);
-    let clauses =
-        ocx.normalize(&ObligationCause::dummy(), param_env, Unnormalized::new_wip(clauses));
+    let clauses = ocx.normalize(&ObligationCause::dummy(), param_env, clauses);
     for clause in clauses {
         let obligation = Obligation::new(tcx, ObligationCause::dummy(), param_env, clause);
         ocx.register_obligation(obligation);
@@ -939,7 +945,7 @@ fn is_impossible_associated_item(
         type Result = ControlFlow<()>;
         fn visit_ty(&mut self, t: Ty<'tcx>) -> Self::Result {
             // If this is a parameter from the trait item's own generics, then bail
-            if let ty::Param(param) = *t.kind()
+            if let ty::Param(param) = t.kind()
                 && let param_def_id = self.generics.type_param(param, self.tcx).def_id
                 && self.tcx.parent(param_def_id) == self.trait_item_def_id
             {
@@ -1016,8 +1022,8 @@ pub fn provide(providers: &mut Providers) {
         is_impossible_associated_item,
         live_args_for_alias_from_outlives_bounds:
             outlives_for_liveness::live_args_for_alias_from_outlives_bounds,
-        args_known_to_outlive_alias_params:
-            outlives_for_liveness::args_known_to_outlive_alias_params,
+        live_args_for_alias_params: outlives_for_liveness::live_args_for_alias_params,
+        captured_args_for_opaque: outlives_for_liveness::captured_args_for_opaque,
         ..*providers
     };
 }

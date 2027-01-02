@@ -191,10 +191,18 @@ impl<Prov: Provenance> Immediate<Prov> {
 
 // ScalarPair needs a type to interpret, so we often have an immediate and a type together
 // as input for binary and cast operations.
-#[derive(Clone)]
 pub struct ImmTy<'tcx, Prov: Provenance = CtfeProvenance> {
     imm: Immediate<Prov>,
     pub layout: TyAndLayout<'tcx>,
+}
+
+// Written by hand instead of derived because the compiler doesn't know that `imm` is `Copy` when
+// deriving due to the `Prov` generic arg and so it uses `clone`, which is slower.
+impl<Prov: Provenance> Clone for ImmTy<'_, Prov> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self { imm: self.imm, layout: self.layout }
+    }
 }
 
 impl<Prov: Provenance> std::fmt::Display for ImmTy<'_, Prov> {
@@ -312,7 +320,10 @@ impl<'tcx, Prov: Provenance> ImmTy<'tcx, Prov> {
     pub fn from_bool(b: bool, tcx: TyCtxt<'tcx>) -> Self {
         // Can use any typing env, since `bool` is always monomorphic.
         let layout = tcx
-            .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(tcx.types.bool))
+            .layout_of(
+                ty::TypingEnv::fully_monomorphized_no_rigid_aliases()
+                    .as_query_input(tcx.types.bool),
+            )
             .unwrap();
         Self::from_scalar(Scalar::from_bool(b), layout)
     }
@@ -321,8 +332,9 @@ impl<'tcx, Prov: Provenance> ImmTy<'tcx, Prov> {
     pub fn from_ordering(c: std::cmp::Ordering, tcx: TyCtxt<'tcx>) -> Self {
         // Can use any typing env, since `Ordering` is always monomorphic.
         let ty = tcx.ty_ordering_enum(DUMMY_SP);
-        let layout =
-            tcx.layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(ty)).unwrap();
+        let layout = tcx
+            .layout_of(ty::TypingEnv::fully_monomorphized_no_rigid_aliases().as_query_input(ty))
+            .unwrap();
         Self::from_scalar(Scalar::Int(c.into()), layout)
     }
 
@@ -350,7 +362,7 @@ impl<'tcx, Prov: Provenance> ImmTy<'tcx, Prov> {
         assert!(self.layout.ty.is_integral());
         let int = self.imm.to_scalar_int();
         assert_eq!(int.size(), self.layout.size);
-        ConstInt::new(int, self.layout.ty.is_signed(), self.layout.ty.is_ptr_sized_integral())
+        ConstInt::new(int, self.layout.ty.signedness(), self.layout.ty.is_ptr_sized_integral())
     }
 
     #[inline]
@@ -482,10 +494,18 @@ pub(super) enum Operand<Prov: Provenance = CtfeProvenance> {
     Indirect(MemPlace<Prov>),
 }
 
-#[derive(Clone)]
 pub struct OpTy<'tcx, Prov: Provenance = CtfeProvenance> {
     op: Operand<Prov>, // Keep this private; it helps enforce invariants.
     pub layout: TyAndLayout<'tcx>,
+}
+
+// Written by hand instead of derived because the compiler doesn't know that `op` is `Copy` when
+// deriving due to the `Prov` generic arg and so it uses `clone`, which is slower.
+impl<Prov: Provenance> Clone for OpTy<'_, Prov> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self { op: self.op, layout: self.layout }
+    }
 }
 
 impl<Prov: Provenance> std::fmt::Debug for OpTy<'_, Prov> {
